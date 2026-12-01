@@ -497,23 +497,31 @@ class ResidualDifferenceAwareAFF(nn.Module):
         return self.base(torch.cat((rgb, ir), dim=1)) + self.alpha * self.aff(rgb, ir)
 
 
-class P2DifferenceFusion(nn.Module):
-    """Add a configurable RGB/IR difference residual to the P2 concat baseline."""
+class P2Fusion(nn.Module):
+    """Fuse P2 RGB/IR features with a baseline, difference residual, or frequency-conditioned modality gate."""
 
     def __init__(
         self, channels: int, out_channels: int, reduction: int = 4, alpha: float = 0.1, mode: str = "baseline"
     ):
-        """Initialize a P2 difference branch with optional base-feature context and gating."""
+        """Initialize the selected P2 fusion mode."""
         super().__init__()
-        if mode not in {"baseline", "difference", "base_difference", "base_difference_gate"}:
+        modes = {
+            "baseline",
+            "difference",
+            "base_difference",
+            "base_difference_gate",
+            "modality_gate",
+            "high_frequency_gate",
+            "low_frequency_gate",
+        }
+        if mode not in modes:
             raise ValueError(
-                "P2 difference mode must be one of baseline, difference, base_difference, base_difference_gate, "
-                f"got {mode!r}"
+                f"P2 fusion mode must be one of {tuple(sorted(modes))}, got {mode!r}"
             )
         self.mode = mode
         self.base = Conv(channels * 2, out_channels, 1, 1)
-        self.alpha = nn.Parameter(torch.tensor(alpha, dtype=torch.float32))
-        if mode != "baseline":
+        if mode in {"difference", "base_difference", "base_difference_gate"}:
+            self.alpha = nn.Parameter(torch.tensor(alpha, dtype=torch.float32))
             branch_channels = channels if mode == "difference" else channels + out_channels
             self.difference = nn.Sequential(
                 DWConv(branch_channels, branch_channels, 3, 1),
@@ -521,9 +529,37 @@ class P2DifferenceFusion(nn.Module):
             )
         if mode == "base_difference_gate":
             self.gate = nn.Sequential(Conv(out_channels * 2, out_channels, 1, 1), nn.Sigmoid())
+        if mode in {"modality_gate", "high_frequency_gate", "low_frequency_gate"}:
+            hidden_channels = max(channels // reduction, 8)
+            self.modality_gate = nn.Sequential(
+                nn.Conv2d(channels * 4, hidden_channels, 1, bias=True),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(hidden_channels, channels * 2, 1, bias=True),
+            )
+            nn.init.zeros_(self.modality_gate[-1].weight)
+            nn.init.zeros_(self.modality_gate[-1].bias)
+            kernel = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]) / 16.0
+            self.register_buffer("lowpass_kernel", kernel.view(1, 1, 3, 3).repeat(channels, 1, 1, 1))
+
+    def _frequency_cues(self, rgb: torch.Tensor, ir: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return matched joint-strength and cross-modal difference cues for the selected frequency band."""
+        if self.mode == "modality_gate":
+            return torch.zeros_like(rgb), torch.zeros_like(ir)
+        rgb_low = nn.functional.conv2d(rgb, self.lowpass_kernel, padding=1, groups=rgb.shape[1])
+        ir_low = nn.functional.conv2d(ir, self.lowpass_kernel, padding=1, groups=ir.shape[1])
+        if self.mode == "high_frequency_gate":
+            rgb_band, ir_band = rgb - rgb_low, ir - ir_low
+        else:
+            rgb_band, ir_band = rgb_low, ir_low
+        return (rgb_band.abs() + ir_band.abs()) * 0.5, (rgb_band - ir_band).abs()
 
     def forward(self, rgb: torch.Tensor, ir: torch.Tensor) -> torch.Tensor:
-        """Fuse P2 streams with an optional explicit difference residual."""
+        """Fuse P2 streams with the configured baseline, residual, or modality-weighting path."""
+        if self.mode in {"modality_gate", "high_frequency_gate", "low_frequency_gate"}:
+            joint, difference = self._frequency_cues(rgb, ir)
+            logits = self.modality_gate(torch.cat((rgb, ir, joint, difference), dim=1))
+            weights = 2.0 * torch.softmax(logits.reshape(logits.shape[0], 2, -1, *logits.shape[2:]), dim=1)
+            return self.base(torch.cat((rgb * weights[:, 0], ir * weights[:, 1]), dim=1))
         base = self.base(torch.cat((rgb, ir), dim=1))
         if self.mode == "baseline":
             return base
@@ -681,7 +717,7 @@ class ResCGAFFP2Backbone(nn.Module):
             else (
                 Conv(p2_channels, p2_channels, 1, 1)
                 if p2_mode == "baseline"
-                else P2DifferenceFusion(branch_p2, p2_channels, aff_reduction, residual_alpha, p2_mode)
+                else P2Fusion(branch_p2, p2_channels, aff_reduction, residual_alpha, p2_mode)
             )
         )
 
@@ -735,7 +771,7 @@ class ResCGAFFP2Backbone(nn.Module):
         ir_p2 = self.ir_p2(x[:, 3:6])
         p2 = (
             self.fuse_p2(rgb_p2, ir_p2)
-            if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2DifferenceFusion))
+            if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2Fusion))
             else self.fuse_p2(torch.cat((rgb_p2, ir_p2), dim=1))
         )
 
