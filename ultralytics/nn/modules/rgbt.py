@@ -14,6 +14,7 @@ __all__ = (
     "MFB",
     "DualInputBackbone",
     "MultiScaleDualInputBackbone",
+    "P3ToP2Residual",
     "ResCGAFFP2Backbone",
     "CMAEnhance",
     "ASPPEnhance",
@@ -497,23 +498,38 @@ class ResidualDifferenceAwareAFF(nn.Module):
         return self.base(torch.cat((rgb, ir), dim=1)) + self.alpha * self.aff(rgb, ir)
 
 
+class P3ToP2Residual(nn.Module):
+    """Inject projected Neck P3 into the P2 lateral feature with an optional gate."""
+
+    def __init__(self, channels: int, gain: float = 0.1, gated: bool = False):
+        """Set the fixed residual gain and initialize the optional gate to unit weight."""
+        super().__init__()
+        self.gain = gain
+        self.gate = nn.Conv2d(2 * channels, channels, 1) if gated else None
+        if self.gate is not None:
+            nn.init.zeros_(self.gate.weight)
+            nn.init.zeros_(self.gate.bias)
+
+    def forward(self, features: list[torch.Tensor]) -> torch.Tensor:
+        """Resize the projected P3 to P2 resolution and add the residual to P2."""
+        p2, p3 = features
+        residual = nn.functional.interpolate(p3, size=p2.shape[-2:], mode="nearest")
+        if self.gate is not None:
+            residual = residual * (2.0 * self.gate(torch.cat((p2, residual), dim=1)).sigmoid())
+        return p2 + self.gain * residual
+
+
 class P2Fusion(nn.Module):
     """Fuse P2 RGB/IR features with a baseline, difference residual, or frequency-conditioned modality gate."""
+
+    modality_modes = {"modality_gate", "independent_modality_gate", "high_frequency_gate", "low_frequency_gate"}
 
     def __init__(
         self, channels: int, out_channels: int, reduction: int = 4, alpha: float = 0.1, mode: str = "baseline"
     ):
         """Initialize the selected P2 fusion mode."""
         super().__init__()
-        modes = {
-            "baseline",
-            "difference",
-            "base_difference",
-            "base_difference_gate",
-            "modality_gate",
-            "high_frequency_gate",
-            "low_frequency_gate",
-        }
+        modes = {"baseline", "difference", "base_difference", "base_difference_gate", *self.modality_modes}
         if mode not in modes:
             raise ValueError(
                 f"P2 fusion mode must be one of {tuple(sorted(modes))}, got {mode!r}"
@@ -529,7 +545,7 @@ class P2Fusion(nn.Module):
             )
         if mode == "base_difference_gate":
             self.gate = nn.Sequential(Conv(out_channels * 2, out_channels, 1, 1), nn.Sigmoid())
-        if mode in {"modality_gate", "high_frequency_gate", "low_frequency_gate"}:
+        if mode in self.modality_modes:
             hidden_channels = max(channels // reduction, 8)
             self.modality_gate = nn.Sequential(
                 nn.Conv2d(channels * 4, hidden_channels, 1, bias=True),
@@ -543,7 +559,7 @@ class P2Fusion(nn.Module):
 
     def _frequency_cues(self, rgb: torch.Tensor, ir: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return matched joint-strength and cross-modal difference cues for the selected frequency band."""
-        if self.mode == "modality_gate":
+        if self.mode in {"modality_gate", "independent_modality_gate"}:
             return torch.zeros_like(rgb), torch.zeros_like(ir)
         rgb_low = nn.functional.conv2d(rgb, self.lowpass_kernel, padding=1, groups=rgb.shape[1])
         ir_low = nn.functional.conv2d(ir, self.lowpass_kernel, padding=1, groups=ir.shape[1])
@@ -555,10 +571,13 @@ class P2Fusion(nn.Module):
 
     def forward(self, rgb: torch.Tensor, ir: torch.Tensor) -> torch.Tensor:
         """Fuse P2 streams with the configured baseline, residual, or modality-weighting path."""
-        if self.mode in {"modality_gate", "high_frequency_gate", "low_frequency_gate"}:
+        if self.mode in self.modality_modes:
             joint, difference = self._frequency_cues(rgb, ir)
             logits = self.modality_gate(torch.cat((rgb, ir, joint, difference), dim=1))
-            weights = 2.0 * torch.softmax(logits.reshape(logits.shape[0], 2, -1, *logits.shape[2:]), dim=1)
+            logits = logits.reshape(logits.shape[0], 2, -1, *logits.shape[2:])
+            weights = (
+                1.0 + 0.5 * logits.tanh() if self.mode == "independent_modality_gate" else 2.0 * logits.softmax(dim=1)
+            )
             return self.base(torch.cat((rgb * weights[:, 0], ir * weights[:, 1]), dim=1))
         base = self.base(torch.cat((rgb, ir), dim=1))
         if self.mode == "baseline":
@@ -662,6 +681,79 @@ class DualInputBackbone(nn.Module):
         return [p3, p4, p5]
 
 
+class P2FrequencyResidual(nn.Module):
+    """Build a P2 residual from independently gated, locally decomposed RGB/IR bands."""
+
+    def __init__(self, channels: int, out_channels: int):
+        """Initialize four independent band gates and a zero residual gain."""
+        super().__init__()
+        self.gate = nn.Conv2d(6 * channels, 4 * channels, 1)
+        self.proj = nn.Conv2d(4 * channels, out_channels, 1)
+        self.alpha = nn.Parameter(torch.zeros(()))
+
+    @staticmethod
+    def _lowpass(x: torch.Tensor) -> torch.Tensor:
+        """Approximate the low-frequency band with replicate-padded local averaging."""
+        return nn.functional.avg_pool2d(nn.functional.pad(x, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+
+    def forward(self, rgb: torch.Tensor, ir: torch.Tensor) -> torch.Tensor:
+        """Return the scaled contribution without changing the original P2 feature."""
+        rgb_low, ir_low = self._lowpass(rgb), self._lowpass(ir)
+        rgb_high, ir_high = rgb - rgb_low, ir - ir_low
+        bands = torch.cat((rgb_low, rgb_high, ir_low, ir_high), dim=1)
+        cues = torch.cat((bands, (rgb_low - ir_low).abs(), (rgb_high - ir_high).abs()), dim=1)
+        return self.alpha * self.proj(bands * self.gate(cues).sigmoid())
+
+
+class CrossScaleSemanticResidual(nn.Module):
+    """Supply gated higher-level semantics to a finer feature before the Neck."""
+
+    def __init__(
+        self,
+        target_channels: int,
+        source_channels: int,
+        width: int,
+        difference_aware: bool = False,
+        spatial_gate: bool = False,
+        sample_adaptive_alpha: bool = False,
+    ):
+        """Initialize cross-scale projections and the selected residual controls."""
+        super().__init__()
+        self.source = nn.Conv2d(source_channels, width, 1)
+        self.condition = nn.Conv2d(target_channels, width, 1)
+        self.difference_aware = difference_aware
+        self.spatial_gate = spatial_gate
+        self.sample_adaptive_alpha = sample_adaptive_alpha
+        gate_channels = 1 if spatial_gate else width
+        cue_count = 3 if difference_aware else 2
+        self.gate = nn.Conv2d(cue_count * width, gate_channels, 1)
+        self.proj = nn.Conv2d(width, target_channels, 1)
+        if sample_adaptive_alpha:
+            hidden = max(width // 4, 1)
+            self.alpha_head = nn.Sequential(nn.Linear(width, hidden), nn.SiLU(), nn.Linear(hidden, 1))
+            nn.init.zeros_(self.alpha_head[-1].weight)
+            nn.init.constant_(self.alpha_head[-1].bias, -4.595)
+        else:
+            self.alpha = nn.Parameter(torch.zeros(()))
+
+    def forward(self, target: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+        """Return a gated semantic residual, optionally scaled per sample."""
+        source = nn.functional.interpolate(self.source(source), size=target.shape[-2:], mode="nearest")
+        condition = self.condition(target)
+        cues = (condition, source, torch.abs(condition - source)) if self.difference_aware else (condition, source)
+        gate = self.gate(torch.cat(cues, dim=1)).sigmoid()
+        residual = self.proj(gate * source)
+        alpha = (
+            self.alpha_head(source.mean(dim=(-2, -1))).sigmoid().view(-1, 1, 1, 1)
+            if self.sample_adaptive_alpha
+            else self.alpha
+        )
+        return alpha * residual
+
+# Preserve the class lookup used by existing BT checkpoints.
+P5ToP4SemanticResidual = CrossScaleSemanticResidual
+
+
 class ResCGAFFP2Backbone(nn.Module):
     """Fuse P2/P3 as before, then preserve RGB/IR streams for configurable P4/P5 enhancement."""
 
@@ -686,6 +778,12 @@ class ResCGAFFP2Backbone(nn.Module):
         p2_mode: str = "baseline",
         p2_fusion: str = "r3",
         p3_fusion: str = "r3",
+        p2_frequency: bool = False,
+        p5_to_p4_width: int = 0,
+        p3_to_p2_width: int = 0,
+        p3_to_p2_difference_aware: bool = False,
+        p3_to_p2_spatial_gate: bool = False,
+        p3_to_p2_sample_adaptive_alpha: bool = False,
     ):
         """Initialize separate RGB/IR P2-P3 stages and independent P4/P5 dual streams."""
         super().__init__()
@@ -761,6 +859,19 @@ class ResCGAFFP2Backbone(nn.Module):
             p5_channels, p5_channels, p5_enhance, p5_fusion, enhance_reduction, residual_alpha, gate_init
         )
         self.sppf = SPPF(p5_channels, p5_channels, 5)
+        if p2_frequency:
+            self.p2_frequency = P2FrequencyResidual(branch_p2, p2_channels)
+        if p5_to_p4_width:
+            self.p5_to_p4 = CrossScaleSemanticResidual(p4_channels, p5_channels, p5_to_p4_width)
+        if p3_to_p2_width:
+            self.p3_to_p2 = CrossScaleSemanticResidual(
+                p2_channels,
+                p3_channels,
+                p3_to_p2_width,
+                difference_aware=p3_to_p2_difference_aware,
+                spatial_gate=p3_to_p2_spatial_gate,
+                sample_adaptive_alpha=p3_to_p2_sample_adaptive_alpha,
+            )
 
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         """Return fused P2, P3, P4, and P5 feature maps."""
@@ -784,6 +895,13 @@ class ResCGAFFP2Backbone(nn.Module):
         rgb_p5 = self.rgb_p5(rgb_p4)
         ir_p5 = self.ir_p5(ir_p4)
         p5 = self.sppf(self.fuse_p5(rgb_p5, ir_p5))
+        # Use the original fused P2 as the semantic condition, even when frequency enhancement is enabled.
+        if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
+            p2 = p2 + p3_to_p2(p2, p3)
+        if (p2_frequency := self._modules.get("p2_frequency")) is not None:
+            p2 = p2 + p2_frequency(rgb_p2, ir_p2)
+        if (p5_to_p4 := self._modules.get("p5_to_p4")) is not None:
+            p4 = p4 + p5_to_p4(p4, p5)
         return [p2, p3, p4, p5]
 
 

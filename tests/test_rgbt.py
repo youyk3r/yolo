@@ -1,7 +1,10 @@
+from pathlib import Path
+
 import pytest
 import torch
 
-from ultralytics.nn.modules.rgbt import ResidualConcatGatedAFF, ResCGAFFP2Backbone
+from ultralytics.nn.modules.rgbt import P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone
+from ultralytics.nn.tasks import DetectionModel
 
 
 @pytest.mark.parametrize("fusion", ("r1", "r2", "r3", "r4", "r5"))
@@ -52,3 +55,53 @@ def test_rescgaff_backbone_legacy_defaults():
     assert model.fuse_p2.fusion_name == "r3"
     assert model.fuse_p3.fusion_name == "r3"
 
+
+@pytest.mark.parametrize(
+    "filename,branch_name,level",
+    (
+        ("ST-stage1-E19-S-P2-LH.yaml", "p2_frequency", 0),
+        ("BT-stage1-E19-M1-54.yaml", "p5_to_p4", 2),
+    ),
+)
+def test_e19_residual_variant(filename, branch_name, level):
+    configs = Path(__file__).resolve().parents[1] / "custom_models"
+    baseline = DetectionModel(str(next(configs.glob("stage4-E19-*.yaml"))), ch=6, verbose=False).eval()
+    variant = DetectionModel(str(configs / filename), ch=6, verbose=False).eval()
+    base_state = baseline.state_dict()
+    branch = getattr(variant.model[0], branch_name)
+    prefix = f"model.0.{branch_name}."
+    assert set(variant.state_dict()) - set(base_state) == {prefix + key for key in branch.state_dict()}
+    missing, unexpected = variant.load_state_dict(base_state, strict=False)
+    assert set(missing) == {prefix + key for key in branch.state_dict()}
+    assert not unexpected
+    for key, value in base_state.items():
+        torch.testing.assert_close(variant.state_dict()[key], value, rtol=0, atol=0)
+
+    x = torch.randn(1, 6, 96, 128)
+    assert branch.alpha.item() == 0
+    with torch.no_grad():
+        base_features = baseline.model[0](x)
+        for actual, expected in zip(variant.model[0](x), base_features):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(variant(x)[0], baseline(x)[0], rtol=0, atol=0)
+
+    variant.requires_grad_(False)
+    branch.requires_grad_(True)
+    variant.model[0](x)[level].square().mean().backward()
+    assert torch.isfinite(branch.alpha.grad) and branch.alpha.grad.abs() > 0
+    with torch.no_grad():
+        branch.alpha.fill_(0.1)
+    branch.zero_grad()
+    features = variant.model[0](x)
+    for index, (actual, expected) in enumerate(zip(features, base_features)):
+        if index == level:
+            assert not torch.equal(actual, expected)
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    features[level].square().mean().backward()
+    assert torch.isfinite(branch.proj.weight.grad).all() and branch.proj.weight.grad.abs().sum() > 0
+
+
+def test_p2_frequency_lowpass_preserves_constant_edges():
+    x = torch.full((1, 16, 5, 7), 2.0)
+    torch.testing.assert_close(P2FrequencyResidual._lowpass(x), x, rtol=0, atol=0)

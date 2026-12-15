@@ -105,6 +105,7 @@ from .rgbt import (
     MFB,
     MultiScaleDualInputBackbone,
     NonLocalEnhance,
+    P3ToP2Residual,
     ResCGAFFP2Backbone,
 )
 from .transformer import (
@@ -168,6 +169,7 @@ __all__ = (
     "EMAAttention",
     "DualInputBackbone",
     "MultiScaleDualInputBackbone",
+    "P3ToP2Residual",
     "ResCGAFFP2Backbone",
     "CMAEnhance",
     "ASPPEnhance",
