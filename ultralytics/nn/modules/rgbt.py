@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 import torch
 import torch.nn as nn
 
@@ -874,28 +876,36 @@ class ResCGAFFP2Backbone(nn.Module):
                 sample_adaptive_alpha=p3_to_p2_sample_adaptive_alpha,
             )
 
+    def _fuse_p2(self, rgb: torch.Tensor, ir: torch.Tensor) -> torch.Tensor:
+        """Use the configured P2 fusion interface."""
+        if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2Fusion)):
+            return self.fuse_p2(rgb, ir)
+        return self.fuse_p2(torch.cat((rgb, ir), dim=1))
+
+    def _fuse_scale(
+        self, level: int, rgb: torch.Tensor, ir: torch.Tensor, fuse: Callable[..., torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the fused feature and unchanged modality streams for the next scale."""
+        return fuse(rgb, ir), rgb, ir
+
     def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
         """Return fused P2, P3, P4, and P5 feature maps."""
         if x.ndim != 4 or x.shape[1] != 6:
-            raise ValueError(f"ResCGAFFP2Backbone expects [B, 6, H, W], got {tuple(x.shape)}")
+            raise ValueError(f"{type(self).__name__} expects [B, 6, H, W], got {tuple(x.shape)}")
 
-        rgb_p2 = self.rgb_p2(x[:, :3])
-        ir_p2 = self.ir_p2(x[:, 3:6])
-        p2 = (
-            self.fuse_p2(rgb_p2, ir_p2)
-            if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2Fusion))
-            else self.fuse_p2(torch.cat((rgb_p2, ir_p2), dim=1))
-        )
+        rgb, ir = x[:, :3], x[:, 3:6]
+        outputs = []
+        for level in range(2, 6):
+            rgb = getattr(self, f"rgb_p{level}")(rgb)
+            ir = getattr(self, f"ir_p{level}")(ir)
+            fuse = self._fuse_p2 if level == 2 else getattr(self, f"fuse_p{level}")
+            fused, rgb, ir = self._fuse_scale(level, rgb, ir, fuse)
+            outputs.append(fused)
+            if level == 2:
+                rgb_p2, ir_p2 = rgb, ir
 
-        rgb_p3 = self.rgb_p3(rgb_p2)
-        ir_p3 = self.ir_p3(ir_p2)
-        p3 = self.fuse_p3(rgb_p3, ir_p3)
-        rgb_p4 = self.rgb_p4(rgb_p3)
-        ir_p4 = self.ir_p4(ir_p3)
-        p4 = self.fuse_p4(rgb_p4, ir_p4)
-        rgb_p5 = self.rgb_p5(rgb_p4)
-        ir_p5 = self.ir_p5(ir_p4)
-        p5 = self.sppf(self.fuse_p5(rgb_p5, ir_p5))
+        p2, p3, p4, p5 = outputs
+        p5 = self.sppf(p5)
         # Use the original fused P2 as the semantic condition, even when frequency enhancement is enabled.
         if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
             p2 = p2 + p3_to_p2(p2, p3)
@@ -1011,7 +1021,7 @@ class WaveletScaleFusion(nn.Module):
         self.fused_high = WaveletHighFrequencyEnhance(channels, out_channels)
 
     def forward(
-        self, rgb: torch.Tensor, ir: torch.Tensor, fuse: nn.Module
+        self, rgb: torch.Tensor, ir: torch.Tensor, fuse: Callable[..., torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return current fused output and reconstructed RGB/IR streams for the next scale."""
         low_rgb, high_rgb, size = HaarWavelet.dwt(rgb)
@@ -1039,50 +1049,39 @@ class WaveletScaleFusion(nn.Module):
 
 
 class E19WMFBBackbone(ResCGAFFP2Backbone):
-    """E19 backbone with Haar WMFB processing at P2, P3, P4, and P5."""
+    """E19 backbone with the complete Haar WMFB at selected P2-P5 scales."""
 
-    def __init__(self, *args, **kwargs):
-        """Retain E19 modules and add one wavelet fusion stage for every output scale."""
-        super().__init__(*args, **kwargs)
-        channel_defaults = (("p2_channels", 32), ("p3_channels", 64), ("p4_channels", 128), ("p5_channels", 256))
-        values = [
-            kwargs.get(name, args[index] if len(args) > index else default)
-            for index, (name, default) in enumerate(channel_defaults)
-        ]
-        p2_channels, p3_channels, p4_channels, p5_channels = values
-        self.wavelet_p2 = WaveletScaleFusion(p2_channels // 2, p2_channels)
-        self.wavelet_p3 = WaveletScaleFusion(p3_channels // 2, p3_channels)
-        self.wavelet_p4 = WaveletScaleFusion(p4_channels, p4_channels)
-        self.wavelet_p5 = WaveletScaleFusion(p5_channels, p5_channels)
+    def __init__(
+        self,
+        p2_channels: int = 32,
+        p3_channels: int = 64,
+        p4_channels: int = 128,
+        p5_channels: int = 256,
+        *args,
+        wmfb_scales: tuple[int, ...] = (2, 3, 4, 5),
+        **kwargs,
+    ):
+        """Add WMFB only at the specified levels; YAML may supply the levels as a trailing list."""
+        if args and isinstance(args[-1], list):
+            *args, wmfb_scales = args
+        levels = set(wmfb_scales)
+        if len(levels) != len(wmfb_scales) or not levels.issubset({2, 3, 4, 5}):
+            raise ValueError(f"WMFB scales must be distinct levels from 2 to 5, got {wmfb_scales!r}")
 
-    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
-        """Return reconstructed P2-P5 outputs and carry updated dual streams across scales."""
-        if x.ndim != 4 or x.shape[1] != 6:
-            raise ValueError(f"E19WMFBBackbone expects [B, 6, H, W], got {tuple(x.shape)}")
+        super().__init__(p2_channels, p3_channels, p4_channels, p5_channels, *args, **kwargs)
+        for level, channels in enumerate((p2_channels, p3_channels, p4_channels, p5_channels), start=2):
+            if level in levels:
+                branch_channels = channels // 2 if level < 4 else channels
+                self.add_module(f"wavelet_p{level}", WaveletScaleFusion(branch_channels, channels))
 
-        rgb_p2, ir_p2 = self.rgb_p2(x[:, :3]), self.ir_p2(x[:, 3:6])
-        p2, rgb_p2, ir_p2 = self.wavelet_p2(
-            rgb_p2,
-            ir_p2,
-            lambda rgb, ir: self.fuse_p2(rgb, ir)
-            if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2Fusion))
-            else self.fuse_p2(torch.cat((rgb, ir), dim=1)),
-        )
-        rgb_p3, ir_p3 = self.rgb_p3(rgb_p2), self.ir_p3(ir_p2)
-        p3, rgb_p3, ir_p3 = self.wavelet_p3(rgb_p3, ir_p3, self.fuse_p3)
-        rgb_p4, ir_p4 = self.rgb_p4(rgb_p3), self.ir_p4(ir_p3)
-        p4, rgb_p4, ir_p4 = self.wavelet_p4(rgb_p4, ir_p4, self.fuse_p4)
-        rgb_p5, ir_p5 = self.rgb_p5(rgb_p4), self.ir_p5(ir_p4)
-        p5, _, _ = self.wavelet_p5(rgb_p5, ir_p5, self.fuse_p5)
-        p5 = self.sppf(p5)
-
-        if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
-            p2 = p2 + p3_to_p2(p2, p3)
-        if (p2_frequency := self._modules.get("p2_frequency")) is not None:
-            p2 = p2 + p2_frequency(rgb_p2, ir_p2)
-        if (p5_to_p4 := self._modules.get("p5_to_p4")) is not None:
-            p4 = p4 + p5_to_p4(p4, p5)
-        return [p2, p3, p4, p5]
+    def _fuse_scale(
+        self, level: int, rgb: torch.Tensor, ir: torch.Tensor, fuse: Callable[..., torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply the complete WMFB only at levels where it was instantiated."""
+        wavelet = self._modules.get(f"wavelet_p{level}")
+        if wavelet is not None:
+            return wavelet(rgb, ir, fuse)
+        return super()._fuse_scale(level, rgb, ir, fuse)
 
 
 class MultiScaleDualInputBackbone(nn.Module):

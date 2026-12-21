@@ -65,7 +65,8 @@ def test_rescgaff_backbone_legacy_defaults():
 )
 def test_e19_residual_variant(filename, branch_name, level):
     configs = Path(__file__).resolve().parents[1] / "custom_models"
-    baseline = DetectionModel(str(next(configs.glob("stage4-E19-*.yaml"))), ch=6, verbose=False).eval()
+    baseline_path = configs / "stage4-E19-P4-CMA-R4-learnable-channel-weight-P5-ASPP-R3-learnable-scalar.yaml"
+    baseline = DetectionModel(str(baseline_path), ch=6, verbose=False).eval()
     variant = DetectionModel(str(configs / filename), ch=6, verbose=False).eval()
     base_state = baseline.state_dict()
     branch = getattr(variant.model[0], branch_name)
