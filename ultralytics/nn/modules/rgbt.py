@@ -954,7 +954,7 @@ class HaarWavelet:
         d = (low - lh - hl + hh) * 0.5
         top = torch.stack((a, b), dim=-1).flatten(-2)
         bottom = torch.stack((c, d), dim=-1).flatten(-2)
-        return torch.stack((top, bottom), dim=-2).flatten(-3)[..., : size[0], : size[1]]
+        return torch.stack((top, bottom), dim=-2).flatten(-3, -2)[..., : size[0], : size[1]]
 
 
 class WaveletHighFrequencyEnhance(nn.Module):
