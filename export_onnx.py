@@ -8,7 +8,7 @@ Default command:
 
 Common command:
     python export_onnx.py --model-path ./model/Fusion/fusion_model.pth --output ./model/Fusion/fusion_model.onnx
-
+    python export_onnx.py --model-path ./net_g_20000.pth --output ./net_g_20000.onnx
 Precision examples:
     python export_onnx.py --precision fp32
     python export_onnx.py --precision fp16 --output ./model/Fusion/fusion_model_fp16.onnx

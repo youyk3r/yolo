@@ -19,6 +19,7 @@ __all__ = (
     "CMAEnhance",
     "ASPPEnhance",
     "NonLocalEnhance",
+    "E19WMFBBackbone",
 )
 
 
@@ -896,6 +897,185 @@ class ResCGAFFP2Backbone(nn.Module):
         ir_p5 = self.ir_p5(ir_p4)
         p5 = self.sppf(self.fuse_p5(rgb_p5, ir_p5))
         # Use the original fused P2 as the semantic condition, even when frequency enhancement is enabled.
+        if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
+            p2 = p2 + p3_to_p2(p2, p3)
+        if (p2_frequency := self._modules.get("p2_frequency")) is not None:
+            p2 = p2 + p2_frequency(rgb_p2, ir_p2)
+        if (p5_to_p4 := self._modules.get("p5_to_p4")) is not None:
+            p4 = p4 + p5_to_p4(p4, p5)
+        return [p2, p3, p4, p5]
+
+
+class AlternatingConvDFM(nn.Module):
+    """Apply shared gated main/auxiliary fusion in both RGB-primary and IR-primary directions.
+
+    The spatial mixer is a depthwise convolution so the module has no extra selective-scan dependency. It keeps the
+    alternating main/auxiliary idea from WaveMamba, but it is not the paper's SS2D implementation.
+    """
+
+    def __init__(self, channels: int):
+        """Create the primary and auxiliary feature processing paths."""
+        super().__init__()
+        self.primary = nn.Sequential(DWConv(channels, channels, 3, 1), Conv(channels, channels, 1, 1))
+        self.auxiliary = nn.Sequential(DWConv(channels, channels, 3, 1), Conv(channels, channels, 1, 1))
+
+    def _one_way(self, primary: torch.Tensor, auxiliary: torch.Tensor) -> torch.Tensor:
+        """Fuse one primary/auxiliary ordering with a primary-derived spatial-channel gate."""
+        gate = primary.sigmoid()
+        return gate * self.primary(primary) + (1.0 - gate) * self.auxiliary(auxiliary)
+
+    def forward(self, rgb: torch.Tensor, ir: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return both RGB-primary and IR-primary outputs using shared weights."""
+        return self._one_way(rgb, ir), self._one_way(ir, rgb)
+
+
+class HaarWavelet:
+    """Single-level orthonormal Haar DWT and IDWT with odd-size support."""
+
+    @staticmethod
+    def dwt(x: torch.Tensor) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[int, int]]:
+        """Return LL, (LH, HL, HH), and the original spatial size."""
+        height, width = x.shape[-2:]
+        if height % 2 or width % 2:
+            x = nn.functional.pad(x, (0, width % 2, 0, height % 2), mode="replicate")
+        a, b = x[..., 0::2, 0::2], x[..., 0::2, 1::2]
+        c, d = x[..., 1::2, 0::2], x[..., 1::2, 1::2]
+        low = (a + b + c + d) * 0.5
+        high = ((a - b + c - d) * 0.5, (a + b - c - d) * 0.5, (a - b - c + d) * 0.5)
+        return low, high, (height, width)
+
+    @staticmethod
+    def idwt(low: torch.Tensor, high: tuple[torch.Tensor, ...], size: tuple[int, int]) -> torch.Tensor:
+        """Reconstruct a tensor from LL/LH/HL/HH and crop padding added for odd dimensions."""
+        lh, hl, hh = high
+        a = (low + lh + hl + hh) * 0.5
+        b = (low - lh + hl - hh) * 0.5
+        c = (low + lh - hl - hh) * 0.5
+        d = (low - lh - hl + hh) * 0.5
+        top = torch.stack((a, b), dim=-1).flatten(-2)
+        bottom = torch.stack((c, d), dim=-1).flatten(-2)
+        return torch.stack((top, bottom), dim=-2).flatten(-3)[..., : size[0], : size[1]]
+
+
+class WaveletHighFrequencyEnhance(nn.Module):
+    """Select the stronger RGB/IR high-frequency coefficient and refine it residually."""
+
+    def __init__(self, in_channels: int, out_channels: int):
+        """Create high-frequency projection and zero-start refinement."""
+        super().__init__()
+        self.project = nn.Conv2d(in_channels, out_channels, 1, bias=False)
+        if in_channels == out_channels:
+            with torch.no_grad():
+                self.project.weight.zero_()
+                self.project.weight[:, :, 0, 0].copy_(torch.eye(in_channels))
+        self.refine = nn.Sequential(
+            nn.Conv2d(out_channels * 3, out_channels * 3, 3, padding=1, groups=out_channels * 3, bias=False),
+            nn.BatchNorm2d(out_channels * 3),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_channels * 3, out_channels * 3, 1, bias=False),
+        )
+        self.alpha = nn.Parameter(torch.zeros((), dtype=torch.float32))
+
+    def _refine(self, bands: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """Project and jointly refine the three directional bands."""
+        projected = tuple(self.project(band) for band in bands)
+        packed = torch.cat(projected, dim=1)
+        packed = packed + self.alpha * self.refine(packed)
+        return packed.chunk(3, dim=1)
+
+    def forward(self, rgb: tuple[torch.Tensor, ...], ir: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """Select the larger-magnitude coefficient at each direction, channel, and location."""
+        selected = tuple(torch.where(r.abs() >= i.abs(), r, i) for r, i in zip(rgb, ir))
+        return self._refine(selected)
+
+    def forward_single(self, bands: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """Refine one modality's high-frequency bands for its next-scale stream."""
+        return self._refine(bands)
+
+
+class WaveletScaleFusion(nn.Module):
+    """Process one scale with E19 low-frequency fusion, alternating DFM, and high-frequency reconstruction."""
+
+    def __init__(self, channels: int, out_channels: int):
+        """Create low-frequency stream enhancement and current-scale fusion paths."""
+        super().__init__()
+        self.dfm = AlternatingConvDFM(channels)
+        self.stream_projection = nn.Conv2d(channels * 2, channels, 1, bias=True)
+        with torch.no_grad():
+            self.stream_projection.weight.zero_()
+            self.stream_projection.bias.zero_()
+            self.stream_projection.weight[:, :channels, 0, 0].copy_(torch.eye(channels))
+        self.fusion_residual = nn.Conv2d(channels * 2, out_channels, 1, bias=False)
+        self.fusion_alpha = nn.Parameter(torch.zeros((), dtype=torch.float32))
+        self.stream_high = WaveletHighFrequencyEnhance(channels, channels)
+        self.fused_high = WaveletHighFrequencyEnhance(channels, out_channels)
+
+    def forward(
+        self, rgb: torch.Tensor, ir: torch.Tensor, fuse: nn.Module
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return current fused output and reconstructed RGB/IR streams for the next scale."""
+        low_rgb, high_rgb, size = HaarWavelet.dwt(rgb)
+        low_ir, high_ir, _ = HaarWavelet.dwt(ir)
+        base = fuse(low_rgb, low_ir)
+
+        # Exchange channel groups before evaluating both main/auxiliary orderings.
+        split = low_rgb.shape[1] // 2
+        exchanged_rgb = torch.cat((low_rgb[:, :split], low_ir[:, split:]), dim=1)
+        exchanged_ir = torch.cat((low_ir[:, :split], low_rgb[:, split:]), dim=1)
+        delta_rgb, delta_ir = self.dfm(exchanged_rgb, exchanged_ir)
+
+        fused_low = base + self.fusion_alpha * self.fusion_residual(torch.cat((delta_rgb, delta_ir), dim=1))
+        fused_high = self.fused_high(high_rgb, high_ir)
+        fused = HaarWavelet.idwt(fused_low, fused_high, size)
+
+        # Each enhanced stream is concatenated with its original low-frequency stream and projected back.
+        next_rgb_low = self.stream_projection(torch.cat((low_rgb, delta_rgb), dim=1))
+        next_ir_low = self.stream_projection(torch.cat((low_ir, delta_ir), dim=1))
+        next_rgb_high = self.stream_high.forward_single(high_rgb)
+        next_ir_high = self.stream_high.forward_single(high_ir)
+        next_rgb = HaarWavelet.idwt(next_rgb_low, next_rgb_high, size)
+        next_ir = HaarWavelet.idwt(next_ir_low, next_ir_high, size)
+        return fused, next_rgb, next_ir
+
+
+class E19WMFBBackbone(ResCGAFFP2Backbone):
+    """E19 backbone with Haar WMFB processing at P2, P3, P4, and P5."""
+
+    def __init__(self, *args, **kwargs):
+        """Retain E19 modules and add one wavelet fusion stage for every output scale."""
+        super().__init__(*args, **kwargs)
+        channel_defaults = (("p2_channels", 32), ("p3_channels", 64), ("p4_channels", 128), ("p5_channels", 256))
+        values = [
+            kwargs.get(name, args[index] if len(args) > index else default)
+            for index, (name, default) in enumerate(channel_defaults)
+        ]
+        p2_channels, p3_channels, p4_channels, p5_channels = values
+        self.wavelet_p2 = WaveletScaleFusion(p2_channels // 2, p2_channels)
+        self.wavelet_p3 = WaveletScaleFusion(p3_channels // 2, p3_channels)
+        self.wavelet_p4 = WaveletScaleFusion(p4_channels, p4_channels)
+        self.wavelet_p5 = WaveletScaleFusion(p5_channels, p5_channels)
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Return reconstructed P2-P5 outputs and carry updated dual streams across scales."""
+        if x.ndim != 4 or x.shape[1] != 6:
+            raise ValueError(f"E19WMFBBackbone expects [B, 6, H, W], got {tuple(x.shape)}")
+
+        rgb_p2, ir_p2 = self.rgb_p2(x[:, :3]), self.ir_p2(x[:, 3:6])
+        p2, rgb_p2, ir_p2 = self.wavelet_p2(
+            rgb_p2,
+            ir_p2,
+            lambda rgb, ir: self.fuse_p2(rgb, ir)
+            if isinstance(self.fuse_p2, (ResidualConcatGatedAFF, P2Fusion))
+            else self.fuse_p2(torch.cat((rgb, ir), dim=1)),
+        )
+        rgb_p3, ir_p3 = self.rgb_p3(rgb_p2), self.ir_p3(ir_p2)
+        p3, rgb_p3, ir_p3 = self.wavelet_p3(rgb_p3, ir_p3, self.fuse_p3)
+        rgb_p4, ir_p4 = self.rgb_p4(rgb_p3), self.ir_p4(ir_p3)
+        p4, rgb_p4, ir_p4 = self.wavelet_p4(rgb_p4, ir_p4, self.fuse_p4)
+        rgb_p5, ir_p5 = self.rgb_p5(rgb_p4), self.ir_p5(ir_p4)
+        p5, _, _ = self.wavelet_p5(rgb_p5, ir_p5, self.fuse_p5)
+        p5 = self.sppf(p5)
+
         if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
             p2 = p2 + p3_to_p2(p2, p3)
         if (p2_frequency := self._modules.get("p2_frequency")) is not None:

@@ -55,6 +55,7 @@ from ultralytics.nn.modules import (
     DWConv,
     DWConvTranspose2d,
     DualInputBackbone,
+    E19WMFBBackbone,
     Focus,
     GhostBottleneck,
     GhostConv,
