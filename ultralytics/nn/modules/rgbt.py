@@ -22,6 +22,7 @@ __all__ = (
     "ASPPEnhance",
     "NonLocalEnhance",
     "E19WMFBBackbone",
+    "E19WMFBPreBackbone",
 )
 
 
@@ -1048,6 +1049,35 @@ class WaveletScaleFusion(nn.Module):
         return fused, next_rgb, next_ir
 
 
+class WaveletFeatureEnhance(nn.Module):
+    """Enhance RGB/IR streams in the wavelet domain before an E19 scale stage."""
+
+    def __init__(self, channels: int):
+        """Create bidirectional low-frequency fusion and separate high-frequency refinement."""
+        super().__init__()
+        self.dfm = AlternatingConvDFM(channels)
+        self.stream_projection = nn.Conv2d(channels * 2, channels, 1, bias=True)
+        with torch.no_grad():
+            self.stream_projection.weight.zero_()
+            self.stream_projection.bias.zero_()
+            self.stream_projection.weight[:, :channels, 0, 0].copy_(torch.eye(channels))
+        self.high = WaveletHighFrequencyEnhance(channels, channels)
+
+    def forward(self, rgb: torch.Tensor, ir: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reconstruct separately enhanced RGB and IR features at the original spatial size."""
+        low_rgb, high_rgb, size = HaarWavelet.dwt(rgb)
+        low_ir, high_ir, _ = HaarWavelet.dwt(ir)
+        split = low_rgb.shape[1] // 2
+        exchanged_rgb = torch.cat((low_rgb[:, :split], low_ir[:, split:]), dim=1)
+        exchanged_ir = torch.cat((low_ir[:, :split], low_rgb[:, split:]), dim=1)
+        delta_rgb, delta_ir = self.dfm(exchanged_rgb, exchanged_ir)
+        next_rgb_low = self.stream_projection(torch.cat((low_rgb, delta_rgb), dim=1))
+        next_ir_low = self.stream_projection(torch.cat((low_ir, delta_ir), dim=1))
+        next_rgb = HaarWavelet.idwt(next_rgb_low, self.high.forward_single(high_rgb), size)
+        next_ir = HaarWavelet.idwt(next_ir_low, self.high.forward_single(high_ir), size)
+        return next_rgb, next_ir
+
+
 class E19WMFBBackbone(ResCGAFFP2Backbone):
     """E19 backbone with the complete Haar WMFB at selected P2-P5 scales."""
 
@@ -1082,6 +1112,62 @@ class E19WMFBBackbone(ResCGAFFP2Backbone):
         if wavelet is not None:
             return wavelet(rgb, ir, fuse)
         return super()._fuse_scale(level, rgb, ir, fuse)
+
+
+class E19WMFBPreBackbone(ResCGAFFP2Backbone):
+    """Apply per-scale DWT/WMFB/IDWT before the original E19 modality and fusion stages."""
+
+    def __init__(
+        self,
+        p2_channels: int = 32,
+        p3_channels: int = 64,
+        p4_channels: int = 128,
+        p5_channels: int = 256,
+        *args,
+        wmfb_scales: tuple[int, ...] = (2, 3, 4, 5),
+        **kwargs,
+    ):
+        """Install WMFB at selected scale inputs while retaining all original E19 stages."""
+        if args and isinstance(args[-1], list):
+            *args, wmfb_scales = args
+        levels = set(wmfb_scales)
+        if len(levels) != len(wmfb_scales) or not levels.issubset({2, 3, 4, 5}):
+            raise ValueError(f"WMFB scales must be distinct levels from 2 to 5, got {wmfb_scales!r}")
+
+        super().__init__(p2_channels, p3_channels, p4_channels, p5_channels, *args, **kwargs)
+        input_channels = {2: 3, 3: p2_channels // 2, 4: p3_channels // 2, 5: p4_channels}
+        for level in levels:
+            self.add_module(f"wavelet_pre_p{level}", WaveletFeatureEnhance(input_channels[level]))
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Enhance each selected scale input, then execute the original E19 scale and fusion modules."""
+        if x.ndim != 4 or x.shape[1] != 6:
+            raise ValueError(f"{type(self).__name__} expects [B, 6, H, W], got {tuple(x.shape)}")
+
+        rgb, ir = x[:, :3], x[:, 3:6]
+        outputs = []
+        rgb_p2, ir_p2 = None, None
+        for level in range(2, 6):
+            wavelet = self._modules.get(f"wavelet_pre_p{level}")
+            if wavelet is not None:
+                rgb, ir = wavelet(rgb, ir)
+            rgb = getattr(self, f"rgb_p{level}")(rgb)
+            ir = getattr(self, f"ir_p{level}")(ir)
+            fuse = self._fuse_p2 if level == 2 else getattr(self, f"fuse_p{level}")
+            fused = fuse(rgb, ir)
+            outputs.append(fused)
+            if level == 2:
+                rgb_p2, ir_p2 = rgb, ir
+
+        p2, p3, p4, p5 = outputs
+        p5 = self.sppf(p5)
+        if (p3_to_p2 := self._modules.get("p3_to_p2")) is not None:
+            p2 = p2 + p3_to_p2(p2, p3)
+        if (p2_frequency := self._modules.get("p2_frequency")) is not None:
+            p2 = p2 + p2_frequency(rgb_p2, ir_p2)
+        if (p5_to_p4 := self._modules.get("p5_to_p4")) is not None:
+            p4 = p4 + p5_to_p4(p4, p5)
+        return [p2, p3, p4, p5]
 
 
 class MultiScaleDualInputBackbone(nn.Module):
