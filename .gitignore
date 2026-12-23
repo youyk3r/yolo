@@ -152,8 +152,9 @@ dmypy.json
 runs/
 wandb/
 .DS_Store
+/experiments
 
-# Neural Network weights -----------------------------------------------------------------------------------------------
+# Neural Network weights --------------------------------------------------------------------
 weights/
 *.weights
 *.pt

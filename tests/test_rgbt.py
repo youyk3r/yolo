@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from ultralytics.nn.modules.rgbt import P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone
+from ultralytics.nn.modules.rgbt import HaarWavelet, P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone
 from ultralytics.nn.tasks import DetectionModel
 
 
@@ -106,3 +106,44 @@ def test_e19_residual_variant(filename, branch_name, level):
 def test_p2_frequency_lowpass_preserves_constant_edges():
     x = torch.full((1, 16, 5, 7), 2.0)
     torch.testing.assert_close(P2FrequencyResidual._lowpass(x), x, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("height,width", ((8, 10), (9, 10), (8, 11), (9, 11)))
+def test_haar_wavelet_roundtrip_shapes_and_gradients(height, width):
+    x = torch.randn(2, 3, height, width, requires_grad=True)
+
+    ll, (lh, hl, hh), original_size = HaarWavelet.dwt(x)
+    reconstructed = HaarWavelet.idwt(ll, (lh, hl, hh), original_size)
+
+    expected_band_shape = (2, 3, (height + 1) // 2, (width + 1) // 2)
+    assert original_size == (height, width)
+    assert all(band.shape == expected_band_shape for band in (ll, lh, hl, hh))
+    assert reconstructed.shape == x.shape
+    torch.testing.assert_close(reconstructed, x, rtol=1e-6, atol=5e-7)
+    reconstructed.square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_haar_wavelet_band_direction_order():
+    horizontal_ramp = torch.arange(8, dtype=torch.float32).view(1, 1, 1, 8).expand(1, 1, 8, 8)
+    vertical_ramp = torch.arange(8, dtype=torch.float32).view(1, 1, 8, 1).expand(1, 1, 8, 8)
+    checkerboard = ((torch.arange(8).view(1, 1, 1, 8) + torch.arange(8).view(1, 1, 8, 1)) % 2).float()
+
+    _, (h_lh, h_hl, h_hh), _ = HaarWavelet.dwt(horizontal_ramp)
+    _, (v_lh, v_hl, v_hh), _ = HaarWavelet.dwt(vertical_ramp)
+    _, (c_lh, c_hl, c_hh), _ = HaarWavelet.dwt(checkerboard)
+
+    assert h_lh.abs().sum() > 0 and h_hl.abs().sum() == 0 and h_hh.abs().sum() == 0
+    assert v_hl.abs().sum() > 0 and v_lh.abs().sum() == 0 and v_hh.abs().sum() == 0
+    assert c_hh.abs().sum() > 0 and c_lh.abs().sum() == 0 and c_hl.abs().sum() == 0
+
+
+def test_haar_wavelet_channel_independence():
+    x = torch.zeros(1, 3, 6, 8)
+    x[:, 1, 2, 3] = 1.0
+
+    bands = HaarWavelet.dwt(x)
+    reconstructed = HaarWavelet.idwt(bands[0], bands[1], bands[2])
+
+    assert all(torch.count_nonzero(band[:, (0, 2)]) == 0 for band in (bands[0], *bands[1]))
+    torch.testing.assert_close(reconstructed, x, rtol=0, atol=0)
