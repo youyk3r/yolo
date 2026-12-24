@@ -968,6 +968,32 @@ class HaarWavelet:
         return torch.stack((top, bottom), dim=-2).flatten(-3, -2)[..., : size[0], : size[1]]
 
 
+class SemanticBandRecalibration(nn.Module):
+    """S1-A0: recalibrate signed Haar coefficients for one modality at one scale."""
+
+    def __init__(self, channels: int):
+        """Build independent channel heads in LL, LH, HL, HH order."""
+        super().__init__()
+        hidden = max(8, (channels + 15) // 16)
+        self.heads = nn.ModuleList()
+        for width in (channels, 2 * channels, 2 * channels, 2 * channels):
+            head = nn.Sequential(nn.Conv2d(width, hidden, 1), nn.SiLU(), nn.Conv2d(hidden, channels, 1))
+            nn.init.normal_(head[-1].weight, std=1e-3)
+            nn.init.zeros_(head[-1].bias)
+            self.heads.append(head)
+
+    def forward(self, bands: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """Return four candidates without modifying or reconstructing the input coefficients."""
+        ll, lh, hl, hh = bands
+        outputs = []
+        for i, (band, head) in enumerate(zip((ll, lh, hl, hh), self.heads)):
+            desc = band.mean(dim=(-2, -1), keepdim=True)
+            if i:
+                desc = torch.cat((desc, band.abs().mean(dim=(-2, -1), keepdim=True)), dim=1)
+            outputs.append(band * (1 + 0.25 * head(desc).tanh()))
+        return tuple(outputs)
+
+
 class WaveletHighFrequencyEnhance(nn.Module):
     """Select the stronger RGB/IR high-frequency coefficient and refine it residually."""
 

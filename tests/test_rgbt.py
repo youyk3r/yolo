@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from ultralytics.nn.modules.rgbt import HaarWavelet, P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone
+from ultralytics.nn.modules.rgbt import HaarWavelet, P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone, SemanticBandRecalibration
 from ultralytics.nn.tasks import DetectionModel
 
 
@@ -147,3 +147,86 @@ def test_haar_wavelet_channel_independence():
 
     assert all(torch.count_nonzero(band[:, (0, 2)]) == 0 for band in (bands[0], *bands[1]))
     torch.testing.assert_close(reconstructed, x, rtol=0, atol=0)
+
+
+def test_haar_wavelet_signed_coefficients_and_replicated_edges():
+    x = torch.tensor([[1., 2., 3.], [4., 8., 6.], [7., 8., 9.]]).reshape(1, 1, 3, 3)
+    ll, high, size = HaarWavelet.dwt(x)
+    expected = (
+        [[7.5, 9.], [15., 18.]],
+        [[-2.5, 0.], [-1., 0.]],
+        [[-4.5, -3.], [0., 0.]],
+        [[1.5, 0.], [0., 0.]],
+    )
+    for band, values in zip((ll, *high), expected):
+        torch.testing.assert_close(band[0, 0], x.new_tensor(values), atol=0, rtol=0)
+    torch.testing.assert_close(HaarWavelet.idwt(ll, high, size), x, atol=0, rtol=0)
+
+
+def test_haar_wavelet_coefficient_synthesis_linearity():
+    gen = torch.Generator().manual_seed(32)
+    base, delta = (torch.randn(4, 2, 3, 5, 6, generator=gen) for _ in range(2))
+    size = (9, 11)
+    alpha = 0.1
+
+    def synth(bands):
+        return HaarWavelet.idwt(bands[0], tuple(bands[1:]), size)
+
+    torch.testing.assert_close(synth(base + alpha * delta), synth(base) + alpha * synth(delta), rtol=1e-6, atol=5e-7)
+
+
+def test_s1_a0_statistics_and_independence():
+    """Check the signed mean, HF absolute mean, and band-specific gain against a scalar oracle."""
+    module = SemanticBandRecalibration(1)
+    x = torch.tensor([[[[-2., 2.]]], [[[1., 3.]]]])
+    with torch.no_grad():
+        for i, head in enumerate(module.heads):
+            head[0].weight.zero_()
+            head[0].bias.zero_()
+            head[0].weight[0, 0] = 1
+            if i:
+                head[0].weight[0, 1] = 0.5
+            head[-1].weight.zero_()
+            head[-1].weight[0, 0] = (i + 1) / 4
+    outputs = module((x,) * 4)
+    for i, out in enumerate(outputs):
+        desc = x.new_tensor([1., 3.] if i else [0., 2.]).reshape(2, 1, 1, 1)
+        expected_gain = 1 + 0.25 * ((i + 1) / 4 * desc * desc.sigmoid()).tanh()
+        torch.testing.assert_close(out, x * expected_gain)
+    changed = module((x + 3, x, x, x))
+    for old, new in zip(outputs[1:], changed[1:]):
+        torch.testing.assert_close(new, old, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("channels,height,width", [(3, 1, 1), (129, 9, 10)])
+def test_s1_a0_interface_init_and_update(channels, height, width):
+    torch.manual_seed(32)
+    module = SemanticBandRecalibration(channels)
+    x = torch.randn(2, channels, height, width, requires_grad=True)
+    low, high, _ = HaarWavelet.dwt(x)
+    bands = (low, *high)
+    originals = [band.detach().clone() for band in bands]
+    outputs = module(bands)
+    gains = []
+    for i, (band, saved, out, head) in enumerate(zip(bands, originals, outputs, module.heads)):
+        assert head[0].in_channels == channels * (1 if i == 0 else 2)
+        assert head[0].out_channels == max(8, (channels + 15) // 16)
+        assert 0 < head[-1].weight.std() < 0.003 and not head[-1].bias.any()
+        torch.testing.assert_close(band, saved, rtol=0, atol=0)
+        assert out.shape == saved.shape and out.dtype == saved.dtype and out.device == saved.device
+        assert torch.isfinite(out).all()
+        if (saved != 0).any():
+            gains.append((out[saved != 0] / saved[saved != 0]).detach())
+        torch.testing.assert_close(out[saved == 0], saved[saved == 0])
+    gain = torch.cat(gains)
+    print(f'C={channels} initial gain range: {gain.min().item():.8f}..{gain.max().item():.8f}')
+    assert (gain - 1).abs().max() < 0.02
+    sum((out * torch.randn_like(out)).mean() for out in outputs).backward()
+    assert torch.isfinite(x.grad).all() and x.grad.abs().max() > 0
+    if height > 1:  # A replicated 1x1 input has exactly zero HF, hence no HF-head gradient.
+        before = [p.detach().clone() for p in module.parameters()]
+        norms = [p.grad.norm().item() for p in module.parameters()]
+        assert all(torch.isfinite(p.grad).all() and p.grad.abs().max() > 0 for p in module.parameters())
+        torch.optim.SGD(module.parameters(), lr=0.1).step()
+        assert all(not torch.equal(p, old) for p, old in zip(module.parameters(), before))
+        print(f'Parameter gradient norms: {min(norms):.3e}..{max(norms):.3e}; all tensors updated')
