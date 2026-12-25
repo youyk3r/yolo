@@ -994,6 +994,147 @@ class SemanticBandRecalibration(nn.Module):
         return tuple(outputs)
 
 
+class _DirectionalSemanticGate(nn.Module):
+    """Build one direction-specific receiver/donor gate and donor projection."""
+
+    def __init__(self, channels: int):
+        """Create independent demand, confidence, relation, and value projections."""
+        super().__init__()
+        self.receiver_demand = nn.Conv2d(channels, channels, 1)
+        self.donor_confidence = nn.Conv2d(channels, channels, 1)
+        self.gate = nn.Conv2d(channels * 6, channels, 1)
+        self.donor_value = nn.Conv2d(channels, channels, 1)
+
+    def forward(self, receiver: torch.Tensor, donor: torch.Tensor) -> torch.Tensor:
+        """Return a bounded relation gate applied to the aligned donor representation."""
+        relation = torch.cat((receiver, donor, (receiver - donor).abs(), receiver * donor), dim=1)
+        demand = self.receiver_demand(receiver)
+        confidence = self.donor_confidence(donor)
+        gate = torch.sigmoid(self.gate(torch.cat((relation, demand, confidence), dim=1)))
+        return gate * self.donor_value(donor)
+
+
+class SemanticCrossModalComplement(nn.Module):
+    """S2-C: form independent bidirectional complements in a shared relation space."""
+
+    def __init__(self, rgb_channels: int, ir_channels: int, relation_channels: int):
+        """Build per-band shared projections and independent directional relation heads."""
+        super().__init__()
+        align_channels = max(rgb_channels, ir_channels)
+        self.rgb_channels = rgb_channels
+        self.ir_channels = ir_channels
+        self.relation_channels = relation_channels
+        self.bands = nn.ModuleList()
+        self.ir_to_rgb = nn.ModuleList()
+        self.rgb_to_ir = nn.ModuleList()
+        for _ in range(4):
+            band = nn.ModuleDict()
+            for role in ("c", "a"):
+                if rgb_channels == ir_channels:
+                    band[f"{role}_rgb_adapter"] = nn.Identity()
+                    band[f"{role}_ir_adapter"] = nn.Identity()
+                else:
+                    band[f"{role}_rgb_adapter"] = nn.Conv2d(rgb_channels, align_channels, 1)
+                    band[f"{role}_ir_adapter"] = nn.Conv2d(ir_channels, align_channels, 1)
+                band[f"p_{role}"] = nn.Conv2d(align_channels, relation_channels, 1)
+            band["q_rel"] = nn.Conv2d(relation_channels * 2, relation_channels, 1)
+            self.bands.append(band)
+            self.ir_to_rgb.append(_DirectionalSemanticGate(relation_channels))
+            self.rgb_to_ir.append(_DirectionalSemanticGate(relation_channels))
+
+    @staticmethod
+    def _validate_bands(bands: tuple[torch.Tensor, ...], channels: int, name: str) -> None:
+        """Validate a four-band tuple before any cross-modal projection."""
+        if len(bands) != 4:
+            raise ValueError(f"{name} must contain LL, LH, HL, HH; got {len(bands)} bands")
+        for index, band in enumerate(bands):
+            if band.ndim != 4 or band.shape[1] != channels:
+                raise ValueError(f"{name}[{index}] must have shape [B, {channels}, H, W], got {tuple(band.shape)}")
+
+    def _project(self, band_index: int, coeff: torch.Tensor, candidate: torch.Tensor, modality: str) -> torch.Tensor:
+        """Map one modality's raw and S1 features through shared role-specific projections."""
+        band = self.bands[band_index]
+        c_aligned = band[f"c_{modality}_adapter"](coeff)
+        a_aligned = band[f"a_{modality}_adapter"](candidate)
+        return band["q_rel"](torch.cat((band["p_c"](c_aligned), band["p_a"](a_aligned)), dim=1))
+
+    def forward(
+        self,
+        rgb_coeffs: tuple[torch.Tensor, ...],
+        rgb_candidates: tuple[torch.Tensor, ...],
+        ir_coeffs: tuple[torch.Tensor, ...],
+        ir_candidates: tuple[torch.Tensor, ...],
+        return_relations: bool = False,
+    ):
+        """Return `(M_ir_to_rgb, M_rgb_to_ir)`, optionally with shared-space diagnostics."""
+        self._validate_bands(rgb_coeffs, self.rgb_channels, "rgb_coeffs")
+        self._validate_bands(rgb_candidates, self.rgb_channels, "rgb_candidates")
+        self._validate_bands(ir_coeffs, self.ir_channels, "ir_coeffs")
+        self._validate_bands(ir_candidates, self.ir_channels, "ir_candidates")
+        outputs_ir_to_rgb, outputs_rgb_to_ir = [], []
+        rgb_relations, ir_relations = [], []
+        for index in range(4):
+            tensors = (rgb_coeffs[index], rgb_candidates[index], ir_coeffs[index], ir_candidates[index])
+            if len({(x.shape[0], x.shape[-2], x.shape[-1]) for x in tensors}) != 1:
+                raise ValueError(f"RGB/IR C/A band {index} must share batch and spatial dimensions")
+            rgb_relation = self._project(index, rgb_coeffs[index], rgb_candidates[index], "rgb")
+            ir_relation = self._project(index, ir_coeffs[index], ir_candidates[index], "ir")
+            outputs_ir_to_rgb.append(self.ir_to_rgb[index](rgb_relation, ir_relation))
+            outputs_rgb_to_ir.append(self.rgb_to_ir[index](ir_relation, rgb_relation))
+            rgb_relations.append(rgb_relation)
+            ir_relations.append(ir_relation)
+        result = (tuple(outputs_ir_to_rgb), tuple(outputs_rgb_to_ir))
+        if return_relations:
+            return (*result, (tuple(rgb_relations), tuple(ir_relations)))
+        return result
+
+
+class SemanticBandContext(nn.Module):
+    """Build fusion-only S3-B context candidates on a single wavelet grid."""
+
+    def __init__(self, rgb_channels, ir_channels, relation_channels, mid_dilation, use_m_condition=True, use_edge_b=True):
+        """Fix the input widths, receptive fields and optional conditioning paths at construction."""
+        super().__init__()
+        d = relation_channels
+        self.rgb = nn.ModuleList(nn.Conv2d(rgb_channels, d, 1) for _ in range(4))
+        self.ir = nn.ModuleList(nn.Conv2d(ir_channels, d, 1) for _ in range(4))
+        self.ll = nn.Conv2d(2 * d, d, 1)
+
+        def branch(rate):
+            return nn.Sequential(
+                nn.Conv2d(d, d, 3, padding=rate, dilation=rate, groups=d), nn.Conv2d(d, d, 1), nn.SiLU()
+            )
+
+        self.local, self.mid = branch(1), branch(mid_dilation)
+        self.mix = nn.Conv2d(2 * d, d, 1)
+        self.direction = nn.ModuleList(nn.Conv2d(4 * d, d, 1) for _ in range(2)) if use_m_condition else None
+        self.condition = nn.Conv2d(2 * d, d, 1) if use_m_condition else None
+        self.edge = nn.ModuleList(nn.Conv2d(2 * d, d, 1) for _ in range(3)) if use_edge_b else None
+        self.read_ll = nn.Conv2d(2 * d, d, 1)
+        self.read_high = nn.ModuleList(nn.Conv2d((4 if use_edge_b else 3) * d, d, 1) for _ in range(3))
+
+    def forward(self, rgb_candidates, ir_candidates, m_ir_to_rgb, m_rgb_to_ir):
+        """Read aligned A and raw bidirectional M; return K in LL, LH, HL, HH order."""
+        if len(rgb_candidates) != 4 or len(ir_candidates) != 4:
+            raise ValueError("Expected four A bands per modality")
+        pairs = [torch.cat((self.rgb[i](rgb_candidates[i]), self.ir[i](ir_candidates[i])), 1) for i in range(4)]
+        base = self.ll(pairs[0])
+        ctx = self.mix(torch.cat((self.local(base), self.mid(base)), 1))
+        if self.condition is not None:
+            if len(m_ir_to_rgb) != 4 or len(m_rgb_to_ir) != 4:
+                raise ValueError("Expected four M bands per direction")
+            directions = [head(torch.cat(bands, 1)) for head, bands in zip(self.direction, (m_ir_to_rgb, m_rgb_to_ir))]
+            q = self.condition(torch.cat(directions, 1))
+            if q.shape != ctx.shape:
+                raise ValueError("M condition must match the A context grid")
+            ctx = ctx * (1 + 0.25 * q.tanh())
+        output = [self.read_ll(torch.cat((base, ctx), 1))]
+        for i, pair in enumerate(pairs[1:]):
+            inputs = (ctx, pair) if self.edge is None else (ctx, pair, self.edge[i](pair))
+            output.append(self.read_high[i](torch.cat(inputs, 1)))
+        return tuple(output)
+
+
 class WaveletHighFrequencyEnhance(nn.Module):
     """Select the stronger RGB/IR high-frequency coefficient and refine it residually."""
 

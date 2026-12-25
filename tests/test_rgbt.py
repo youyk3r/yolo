@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from ultralytics.nn.modules.rgbt import HaarWavelet, P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone, SemanticBandRecalibration
+from ultralytics.nn.modules.rgbt import HaarWavelet, P2FrequencyResidual, ResidualConcatGatedAFF, ResCGAFFP2Backbone, SemanticBandRecalibration, SemanticCrossModalComplement
 from ultralytics.nn.tasks import DetectionModel
 
 
@@ -230,3 +230,130 @@ def test_s1_a0_interface_init_and_update(channels, height, width):
         torch.optim.SGD(module.parameters(), lr=0.1).step()
         assert all(not torch.equal(p, old) for p, old in zip(module.parameters(), before))
         print(f'Parameter gradient norms: {min(norms):.3e}..{max(norms):.3e}; all tensors updated')
+
+
+@pytest.mark.parametrize("rgb_channels,ir_channels", [(8, 8), (5, 9)])
+def test_s2_shared_relation_space_and_direction_independence(rgb_channels, ir_channels):
+    """Check shared projections, aligned unequal channels, and isolated directional parameters."""
+    torch.manual_seed(41)
+    module = SemanticCrossModalComplement(rgb_channels, ir_channels, relation_channels=7)
+    rgb_c = tuple(torch.randn(2, rgb_channels, 4, 5) for _ in range(4))
+    rgb_a = tuple(torch.randn_like(x) for x in rgb_c)
+    ir_c = tuple(torch.randn(2, ir_channels, 4, 5) for _ in range(4))
+    ir_a = tuple(torch.randn_like(x) for x in ir_c)
+    m_ir_rgb, m_rgb_ir, (r_rgb, r_ir) = module(rgb_c, rgb_a, ir_c, ir_a, return_relations=True)
+
+    assert len(m_ir_rgb) == len(m_rgb_ir) == 4
+    assert all(x.shape == (2, 7, 4, 5) and torch.isfinite(x).all() for x in (*m_ir_rgb, *m_rgb_ir))
+    assert all(x.shape == (2, 7, 4, 5) for x in (*r_rgb, *r_ir))
+    for band in module.bands:
+        assert band["p_c"] is not band["p_a"]
+        assert band["q_rel"] is not band["p_c"]
+    assert all(module.bands[i]["p_c"] is not module.bands[j]["p_c"] for i in range(4) for j in range(i + 1, 4))
+    assert all(module.bands[i]["p_a"] is not module.bands[j]["p_a"] for i in range(4) for j in range(i + 1, 4))
+    assert all(module.bands[i]["q_rel"] is not module.bands[j]["q_rel"] for i in range(4) for j in range(i + 1, 4))
+    assert module.ir_to_rgb[0].gate.weight is not module.rgb_to_ir[0].gate.weight
+    assert module.ir_to_rgb[0].donor_value.weight is not module.rgb_to_ir[0].donor_value.weight
+    if rgb_channels == ir_channels:
+        _, _, (same_rgb, same_ir) = module(rgb_c, rgb_a, rgb_c, rgb_a, return_relations=True)
+        for left, right in zip(same_rgb, same_ir):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+    for direction in (*module.ir_to_rgb, *module.rgb_to_ir):
+        rel = torch.randn(2, 7, 4, 5)
+        descriptor = torch.cat((rel, rel, rel.abs(), rel * rel,
+                                direction.receiver_demand(rel), direction.donor_confidence(rel)), dim=1)
+        gate = direction.gate(descriptor).sigmoid()
+        assert gate.shape == rel.shape and ((gate >= 0) & (gate <= 1)).all()
+        gate_receiver = direction.gate(descriptor).sigmoid()
+        changed_descriptor = descriptor.clone()
+        changed_descriptor[:, 0] += 2  # perturb the receiver component of the relation descriptor
+        gate_changed = direction.gate(changed_descriptor).sigmoid()
+        assert not torch.equal(gate_receiver, gate_changed)
+
+    before_rgb_ir = tuple(x.detach().clone() for x in m_rgb_ir)
+    before_ir_rgb = tuple(x.detach().clone() for x in m_ir_rgb)
+    with torch.no_grad():
+        module.ir_to_rgb[0].donor_value.bias.add_(0.5)
+    after_ir_rgb, after_rgb_ir = module(rgb_c, rgb_a, ir_c, ir_a)
+    assert not torch.equal(after_ir_rgb[0], before_ir_rgb[0])
+    for old, new in zip(before_rgb_ir, after_rgb_ir):
+        torch.testing.assert_close(old, new, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rgb_channels,ir_channels", [(4, 4), (3, 5)])
+def test_s2_shape_validation_and_gradient_flow(rgb_channels, ir_channels):
+    """Check C/A input contracts, bad-grid rejection, and trainable bidirectional paths."""
+    torch.manual_seed(42)
+    module = SemanticCrossModalComplement(rgb_channels, ir_channels, relation_channels=6)
+    rgb_c = tuple(torch.randn(2, rgb_channels, 3, 4, requires_grad=True) for _ in range(4))
+    rgb_a = tuple(torch.randn(2, rgb_channels, 3, 4, requires_grad=True) for _ in range(4))
+    ir_c = tuple(torch.randn(2, ir_channels, 3, 4, requires_grad=True) for _ in range(4))
+    ir_a = tuple(torch.randn(2, ir_channels, 3, 4, requires_grad=True) for _ in range(4))
+    out_a, out_b = module(rgb_c, rgb_a, ir_c, ir_a)
+    probes_a = [torch.randn_like(x) for x in out_a]
+    probes_b = [torch.randn_like(x) for x in out_b]
+    sum((x * p).mean() for x, p in zip((*out_a, *out_b), (*probes_a, *probes_b))).backward()
+    assert all(x.grad is not None and torch.isfinite(x.grad).all() and x.grad.abs().max() > 0
+               for x in (*rgb_c, *rgb_a, *ir_c, *ir_a))
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
+    assert all(p.grad.abs().max() > 0 for p in module.parameters())
+
+    bad_ir = (*ir_c[:3], torch.randn(2, ir_channels, 2, 4))
+    with pytest.raises(ValueError, match="share batch and spatial"):
+        module(rgb_c, rgb_a, bad_ir, ir_a)
+    with pytest.raises(ValueError, match="must contain"):
+        module(rgb_c[:3], rgb_a[:3], ir_c[:3], ir_a[:3])
+
+
+@pytest.mark.parametrize(("width", "grid", "rate"), [(256, 8, 2), (512, 4, 3)])
+def test_s3_context_flow(width, grid, rate):
+    from ultralytics.nn.modules.rgbt import SemanticBandContext
+
+    torch.manual_seed(19)
+    d = width // 4
+    module = SemanticBandContext(width, width, d, rate)
+    inputs = [tuple(torch.randn(1, c, grid, grid, requires_grad=True) for _ in range(4)) for c in (width, width, d, d)]
+    seen = {}
+
+    def capture(name):
+        def hook(layer, args, out):
+            seen[name] = (args[0], out)
+        return hook
+
+    hooks = [getattr(module, name).register_forward_hook(capture(name)) for name in ('local', 'mid', 'mix', 'condition', 'read_ll')]
+    output = module(*inputs)
+    for hook in hooks:
+        hook.remove()
+    assert seen['local'][0] is seen['mid'][0]
+    expected = seen['mix'][1] * (1 + 0.25 * seen['condition'][1].tanh())
+    torch.testing.assert_close(seen['read_ll'][0][:, d:], expected)
+    assert len(output) == 4 and all(t.shape == (1, d, grid, grid) and t.isfinite().all() for t in output)
+    sum((t * torch.randn_like(t)).sum() for t in output).backward()
+    for t in [*module.parameters(), *(t for bands in inputs for t in bands)]:
+        assert t.grad is not None and t.grad.isfinite().all() and t.grad.abs().sum() > 0
+    changed = list(inputs[0]); changed[2] = changed[2] + 1
+    actual = module(changed, *inputs[1:])
+    assert [not torch.equal(x, y) for x, y in zip(actual, output)] == [False, False, True, False]
+    # Count valid taps independently at every grid point with a unit depthwise kernel.
+    conv = module.mid[0]
+    with torch.no_grad():
+        conv.weight.fill_(1); conv.bias.zero_()
+    counts = torch.tensor([sum(0 <= i + off < grid for off in (-rate, 0, rate)) for i in range(grid)])
+    torch.testing.assert_close(conv(torch.ones(1, d, grid, grid))[0, 0], (counts[:, None] * counts).float())
+
+
+@pytest.mark.parametrize('m,edge', [(False, True), (True, False), (False, False)])
+def test_s3_ablation(m, edge):
+    from ultralytics.nn.modules.rgbt import SemanticBandContext
+
+    module = SemanticBandContext(3, 5, 4, 3, use_m_condition=m, use_edge_b=edge)
+    args = [tuple(torch.randn(2, c, 1, 1) for _ in range(4)) for c in (3, 5, 4, 4)]
+    out = module(*args)
+    assert all(t.shape == (2, 4, 1, 1) and t.isfinite().all() for t in out)
+    assert (module.edge is not None) == edge
+    if not m:
+        assert module.condition is module.direction is None
+        for a, b in zip(out, module(*args[:2], None, None)):
+            torch.testing.assert_close(a, b)
+    sum(t.sum() for t in out).backward()
+    assert all(branch[1].weight.grad.abs().sum() > 0 for branch in (module.local, module.mid))

@@ -83,6 +83,7 @@ from ultralytics.nn.modules import (
     Segment,
     Segment26,
     SemanticSegment,
+    SemanticWMFBBackbone,
     TorchVision,
     WorldDetect,
     YOLOEDetect,

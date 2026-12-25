@@ -123,6 +123,8 @@ from .transformer import (
     TransformerLayer,
 )
 
+from .s_wmfb import SemanticWMFBBackbone, SemanticWMFBScale
+
 __all__ = (
     "AIFI",
     "C1",
@@ -209,6 +211,8 @@ __all__ = (
     "Segment",
     "Segment26",
     "SemanticSegment",
+    "SemanticWMFBBackbone",
+    "SemanticWMFBScale",
     "SpatialAttention",
     "TorchVision",
     "TransformerBlock",
