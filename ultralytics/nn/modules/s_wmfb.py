@@ -100,8 +100,8 @@ class SemanticResidualReadout(nn.Module):
         refs = [torch.cat(pair, 1) for pair in zip(rgb_a, ir_a)]
         base = self.spatial_base(rgb_a, ir_a, size)
         correction = self.fused(sources, refs, relations, size)
-        if (base.shape, base.dtype, base.device) != (correction.shape, correction.dtype, correction.device):
-            raise ValueError('Spatial base and correction must match before injection')
+        if base.shape != correction.shape or base.device != correction.device:
+            raise ValueError("Spatial base and correction must share shape and device before injection")
         fused = base + correction
         if self.rgb is None:
             return fused

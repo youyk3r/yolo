@@ -289,6 +289,18 @@ def test_s2_traces_with_aligned_bands():
         torch.testing.assert_close(traced(*inputs), module(*inputs))
 
 
+def test_semantic_wmfb_s4_allows_amp_dtype_promotion():
+    """S4 adds FP32 spatial bases to autocast corrections using PyTorch promotion."""
+    from ultralytics.nn.modules.s_wmfb import SemanticWMFBScale
+
+    module = SemanticWMFBScale(8, 4, mid_dilation=2, return_modal=True).eval()
+    inputs = (torch.rand(2, 8, 20, 20), torch.rand(2, 8, 20, 20))
+    with torch.no_grad(), torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        outputs = module(*inputs)
+    assert all(output.shape == (2, 8, 20, 20) for output in outputs)
+    assert all(torch.isfinite(output).all() for output in outputs)
+
+
 def test_semantic_wmfb_onnx_preserves_bchw(tmp_path):
     """S4 base expansion and Haar reconstruction must both export as BCHW."""
     from ultralytics.nn.modules.s_wmfb import SemanticWMFBScale
