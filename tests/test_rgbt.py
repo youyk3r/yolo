@@ -280,6 +280,31 @@ def test_s2_shared_relation_space_and_direction_independence(rgb_channels, ir_ch
         torch.testing.assert_close(old, new, rtol=0, atol=0)
 
 
+def test_s2_traces_with_aligned_bands():
+    """Legacy ONNX tracing must accept equal sizes from distinct C/A tensors."""
+    module = SemanticCrossModalComplement(3, 5, relation_channels=4).eval()
+    inputs = tuple(tuple(torch.rand(1, c, 4, 5) for _ in range(4)) for c in (3, 3, 5, 5))
+    with torch.no_grad():
+        traced = torch.jit.trace(module, inputs, check_trace=False)
+        torch.testing.assert_close(traced(*inputs), module(*inputs))
+
+
+def test_semantic_wmfb_onnx_preserves_bchw(tmp_path):
+    """S4 base expansion and Haar reconstruction must both export as BCHW."""
+    from ultralytics.nn.modules.s_wmfb import SemanticWMFBScale
+    from ultralytics.utils.export.engine import torch2onnx
+
+    onnx = pytest.importorskip("onnx")
+    module = SemanticWMFBScale(8, 4, mid_dilation=2, return_modal=True).eval()
+    inputs = (torch.rand(1, 8, 20, 20), torch.rand(1, 8, 20, 20))
+    path = tmp_path / "swmfb.onnx"
+    torch2onnx(module, inputs, path, input_names=["rgb", "ir"], output_names=["rgb_out", "ir_out", "fused"])
+    graph = onnx.load(path)
+    onnx.checker.check_model(graph, full_check=True)
+    for output in graph.graph.output:
+        assert tuple(dim.dim_value for dim in output.type.tensor_type.shape.dim) == (1, 8, 20, 20)
+
+
 @pytest.mark.parametrize("rgb_channels,ir_channels", [(4, 4), (3, 5)])
 def test_s2_shape_validation_and_gradient_flow(rgb_channels, ir_channels):
     """Check C/A input contracts, bad-grid rejection, and trainable bidirectional paths."""

@@ -1075,7 +1075,9 @@ class SemanticCrossModalComplement(nn.Module):
         rgb_relations, ir_relations = [], []
         for index in range(4):
             tensors = (rgb_coeffs[index], rgb_candidates[index], ir_coeffs[index], ir_candidates[index])
-            if len({(x.shape[0], x.shape[-2], x.shape[-1]) for x in tensors}) != 1:
+            # Compare sizes directly to keep tensor dimensions traceable through ONNX export.
+            batch, _, height, width = tensors[0].shape
+            if any((x.shape[0], *x.shape[-2:]) != (batch, height, width) for x in tensors[1:]):
                 raise ValueError(f"RGB/IR C/A band {index} must share batch and spatial dimensions")
             rgb_relation = self._project(index, rgb_coeffs[index], rgb_candidates[index], "rgb")
             ir_relation = self._project(index, ir_coeffs[index], ir_candidates[index], "ir")

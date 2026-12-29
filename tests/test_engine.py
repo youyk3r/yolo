@@ -248,67 +248,320 @@ def test_nan_recovery():
     assert nan_injected[0], "NaN injection failed"
 
 
-def test_checkpoint_fp16_overflow():
-    """Test a finite model whose weights overflow fp16 is still checkpointed (clamped) instead of skipped."""
+def test_checkpoint_fp16_overflow(tmp_path):
+    """Preserve finite checkpoint weights that exceed fp16 serialization range."""
+    model, ema_model = torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)
+    ema_model.weight.data.fill_(1.0e5)
+    trainer = object.__new__(BaseTrainer)
+    trainer.model = model
+    trainer.ema = SimpleNamespace(ema=ema_model, updates=1)
+    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    trainer.scaler = SimpleNamespace(get_scale=lambda: 1.0, state_dict=lambda: {})
+    trainer.args = SimpleNamespace()
+    trainer.metrics, trainer.fitness, trainer.best_fitness, trainer.epoch = {}, 0.0, 0.0, 0
+    trainer.read_results_csv = lambda: ""
+    trainer.save_period = -1
+    trainer.wdir = tmp_path / "weights"
+    trainer.last, trainer.best = trainer.wdir / "last.pt", trainer.wdir / "best.pt"
 
-    def inflate_ema(trainer):
-        """Push an EMA weight above the fp16 max (65504) so its fp16 snapshot would otherwise become Inf."""
-        if trainer.ema is not None:
-            next(iter(trainer.ema.ema.parameters())).data.flatten()[0] = 1.0e5
-
-    overrides = {"data": "coco8.yaml", "model": "yolo26n.yaml", "imgsz": 32, "epochs": 2}
-    trainer = detect.DetectionTrainer(overrides=overrides)
-    trainer.add_callback("on_train_epoch_end", inflate_ema)
-    trainer.train()
-    assert trainer.last.exists(), "checkpoint not saved for a finite model with fp16-overflowing weights"
+    assert trainer.save_model()
     model, _ = load_checkpoint(trainer.last)
-    assert all(torch.isfinite(v).all() for v in model.state_dict().values() if isinstance(v, torch.Tensor)), (
-        "saved checkpoint contains NaN/Inf"
-    )
-    # Validation must leave the live EMA fp32 and unchanged; checkpoint serialization may clamp its fp16 copy.
-    ema_param = next(iter(trainer.ema.ema.parameters()))
-    assert ema_param.dtype == torch.float32 and torch.isfinite(ema_param).all() and ema_param.flatten()[0] == 1.0e5, (
-        "validation corrupted the live EMA"
-    )
+    assert torch.isfinite(model.weight).all()
+    assert torch.all(model.weight == 1.0e5)
+    assert next(iter(ema_model.parameters())).dtype == torch.float32
 
 
-def test_checkpoint_nonfinite_ema_resync():
-    """Test a non-finite EMA on a finite model is resynced (not skipped) so the run still produces a checkpoint."""
+@pytest.mark.parametrize("poison_model", [False, True])
+def test_checkpoint_nonfinite_ema_rejected(tmp_path, poison_model):
+    """Reject non-finite model/EMA states and preserve the previous valid checkpoint."""
+    model, ema_model = torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)
+    ema_model.weight.data[0, 0] = float("inf")
+    if poison_model:
+        model.weight.data[0, 0] = float("nan")
+    trainer = object.__new__(BaseTrainer)
+    trainer.model = model
+    trainer.ema = SimpleNamespace(ema=ema_model, updates=0)
+    trainer.optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    trainer.scaler = SimpleNamespace(get_scale=lambda: 1.0, state_dict=lambda: {})
+    trainer.args = SimpleNamespace()
+    trainer.metrics, trainer.fitness, trainer.best_fitness, trainer.epoch = {}, 0.0, 0.0, 0
+    trainer.read_results_csv = lambda: ""
+    trainer.save_period = -1
+    trainer.wdir = tmp_path / "weights"
+    trainer.last, trainer.best = trainer.wdir / "last.pt", trainer.wdir / "best.pt"
+    trainer.wdir.mkdir()
+    trainer.last.write_bytes(b"previous-valid-checkpoint")
 
-    def poison_ema(trainer):
-        """Make the live fp32 EMA genuinely non-finite while the model stays finite (sticky-NaN on a finite-loss run)."""
-        if trainer.ema is not None:
-            next(iter(trainer.ema.ema.parameters())).data.flatten()[0] = float("inf")
-
-    overrides = {"data": "coco8.yaml", "model": "yolo26n.yaml", "imgsz": 32, "epochs": 2}
-    trainer = detect.DetectionTrainer(overrides=overrides)
-    trainer.add_callback("on_train_epoch_end", poison_ema)
-    trainer.train()
-    assert trainer.last.exists(), "no checkpoint saved when the EMA went non-finite on a finite model"
-    model, _ = load_checkpoint(trainer.last)
-    assert all(torch.isfinite(v).all() for v in model.state_dict().values() if isinstance(v, torch.Tensor)), (
-        "saved checkpoint contains NaN/Inf"
-    )
+    with pytest.raises(RuntimeError, match="non-finite tensor state"):
+        trainer.save_model()
+    assert trainer.last.read_bytes() == b"previous-valid-checkpoint"
 
 
-def test_checkpoint_nonfinite_ema_and_model_sanitized():
-    """Test a tensor non-finite in both EMA and model is sanitized (not skipped) so the run still produces a checkpoint."""
+@pytest.mark.parametrize("bad_gradient", [float("nan"), float("inf")])
+def test_optimizer_step_rejects_nonfinite_unscaled_gradients(bad_gradient):
+    """Reject NaN/Inf gradients before optimizer or EMA state can change."""
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    param = next(model.parameters())
+    param.grad = torch.ones_like(param)
+    param.grad.flatten()[0] = bad_gradient
 
-    def poison_ema_and_model(trainer):
-        """Force the first parameter non-finite in both the live EMA and the model (finite-loss sticky-NaN)."""
-        if trainer.ema is not None:
-            next(iter(trainer.ema.ema.parameters())).data.flatten()[0] = float("inf")
-            next(iter(unwrap_model(trainer.model).parameters())).data.flatten()[0] = float("nan")
+    class FakeScaler:
+        scale = 65536.0
 
-    overrides = {"data": "coco8.yaml", "model": "yolo26n.yaml", "imgsz": 32, "epochs": 1}
-    trainer = detect.DetectionTrainer(overrides=overrides)
-    trainer.add_callback("on_train_epoch_end", poison_ema_and_model)
-    trainer.train()
-    assert trainer.last.exists(), "no checkpoint saved when a tensor went non-finite in both EMA and model"
-    model, _ = load_checkpoint(trainer.last)
-    assert all(torch.isfinite(v).all() for v in model.state_dict().values() if isinstance(v, torch.Tensor)), (
-        "saved checkpoint contains NaN/Inf"
-    )
+        def __init__(self):
+            self.step_calls = 0
+            self.update_calls = 0
+
+        def get_scale(self):
+            return self.scale
+
+        def unscale_(self, optimizer):
+            pass
+
+        def step(self, optimizer):
+            self.step_calls += 1
+            optimizer.step()
+
+        def update(self):
+            self.update_calls += 1
+            self.scale *= 0.5
+
+        def state_dict(self):
+            return {"scale": self.scale}
+
+    class FakeEMA:
+        updates = 0
+
+        def update(self, model):
+            self.updates += 1
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = FakeScaler(), FakeEMA(), 0
+    before = param.detach().clone()
+
+    assert trainer.optimizer_step() is False
+    assert trainer.scaler.step_calls == 0
+    assert trainer.scaler.update_calls == 1
+    assert optimizer.state == {}
+    assert torch.equal(param, before)
+    assert trainer.ema.updates == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GradScaler state-machine test requires CUDA")
+def test_cuda_scaler_rejects_repeated_unscale_injections_and_resets_state():
+    """Fail closed on repeated post-unscale NaN/Inf and prove the CUDA scaler state resets."""
+    model = torch.nn.Linear(2, 1, bias=False).cuda()
+
+    class CountingSGD(torch.optim.SGD):
+        step_calls = 0
+
+        def step(self, closure=None):
+            self.step_calls += 1
+            return super().step(closure)
+
+    optimizer = CountingSGD(model.parameters(), lr=0.1)
+    scaler = torch.cuda.amp.GradScaler()
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = scaler, None, 0
+    param = next(model.parameters())
+    before = param.detach().clone()
+    original_unscale = scaler.unscale_
+
+    for bad_gradient in (float("nan"), float("inf")):
+        def unscale_then_inject(current_optimizer):
+            original_unscale(current_optimizer)
+            state = scaler._per_optimizer_states[id(current_optimizer)]
+            assert sum(float(value.item()) for value in state["found_inf_per_device"].values()) == 0.0
+            param.grad.flatten()[0] = bad_gradient
+
+        scaler.unscale_ = unscale_then_inject
+        loss = model(torch.ones(1, 2, device="cuda")).sum()
+        scaler.scale(loss).backward()
+        with pytest.raises(RuntimeError, match="failed to back off"):
+            trainer.optimizer_step()
+        assert optimizer.step_calls == 0
+        assert optimizer.state == {}
+        assert torch.equal(param, before)
+        assert not scaler._per_optimizer_states
+        scaler.unscale_ = original_unscale
+
+    optimizer.zero_grad()
+    loss = model(torch.ones(1, 2, device="cuda")).sum()
+    scaler.scale(loss).backward()
+    assert trainer.optimizer_step() is True
+    assert optimizer.step_calls == 1
+    assert torch.isfinite(param).all()
+
+
+def test_optimizer_step_updates_finite_gradients():
+    """Keep the ordinary finite-gradient optimizer and EMA path functional."""
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    param = next(model.parameters())
+    param.grad = torch.ones_like(param)
+    before = param.detach().clone()
+
+    class FakeScaler:
+        step_calls = 0
+
+        def get_scale(self):
+            return 1.0
+
+        def unscale_(self, optimizer):
+            pass
+
+        def step(self, optimizer):
+            self.step_calls += 1
+            optimizer.step()
+
+        def update(self):
+            pass
+
+    class FakeEMA:
+        def __init__(self):
+            self.updates = 0
+            self.ema = model
+
+        def update(self, model):
+            self.updates += 1
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = FakeScaler(), FakeEMA(), 0
+
+    assert trainer.optimizer_step() is True
+    assert trainer.scaler.step_calls == 1
+    assert trainer.ema.updates == 1
+    assert not torch.equal(param, before)
+
+
+def test_optimizer_step_stops_when_scaler_update_underflows():
+    """Stop at the update that produces scale zero, before a later unsafe unscale can occur."""
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    param = next(model.parameters())
+    param.grad = torch.full_like(param, float("inf"))
+
+    class UnderflowScaler:
+        def __init__(self):
+            self.scale = 1.401298464324817e-45
+
+        def get_scale(self):
+            return self.scale
+
+        def unscale_(self, optimizer):
+            pass
+
+        def update(self):
+            self.scale = 0.0
+
+        def state_dict(self):
+            return {"scale": self.scale}
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = UnderflowScaler(), None, 0
+    before = param.detach().clone()
+
+    with pytest.raises(RuntimeError, match="failed to back off"):
+        trainer.optimizer_step()
+    assert optimizer.state == {}
+    assert torch.equal(param, before)
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0, float("nan"), float("inf")])
+def test_optimizer_step_rejects_invalid_scale(scale):
+    """Reject zero, negative, or non-finite scales before unscale or optimizer state can be touched."""
+    model = torch.nn.Linear(2, 1, bias=False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    param = next(model.parameters())
+    param.grad = torch.ones_like(param)
+
+    class InvalidScaler:
+        def get_scale(self):
+            return scale
+
+        def unscale_(self, optimizer):
+            pytest.fail("unscale must not run with an invalid scale")
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = InvalidScaler(), None, 0
+    before = param.detach().clone()
+    with pytest.raises(RuntimeError, match="finite and positive"):
+        trainer.optimizer_step()
+    assert optimizer.state == {}
+    assert torch.equal(param, before)
+
+
+def test_invalid_checkpoint_state_is_rejected_before_loading():
+    """Reject corrupted scaler/optimizer state before mutating live training state."""
+    calls = []
+
+    class FakeOptimizer:
+        def load_state_dict(self, state):
+            calls.append("optimizer")
+
+    class FakeScaler:
+        def load_state_dict(self, state):
+            calls.append("scaler")
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.optimizer, trainer.scaler, trainer.ema = FakeOptimizer(), FakeScaler(), None
+    checkpoint = {"optimizer": {"state": {0: {"exp_avg": torch.tensor([float("nan")])}}}, "scaler": {"scale": 0.0}}
+
+    with pytest.raises(RuntimeError, match="checkpoint optimizer"):
+        trainer._load_checkpoint_state(checkpoint)
+    assert calls == []
+
+
+@pytest.mark.parametrize("poison_state", [False, True])
+def test_optimizer_step_does_not_propagate_post_step_corruption_to_ema(poison_state):
+    """Stop after corrupted parameters or optimizer state before the EMA receives the bad update."""
+    model = torch.nn.Linear(2, 1, bias=False)
+
+    class CorruptingOptimizer(torch.optim.SGD):
+        def step(self, closure=None):
+            super().step(closure)
+            param = self.param_groups[0]["params"][0]
+            if poison_state:
+                self.state[param]["momentum_buffer"] = torch.full_like(param, float("nan"))
+            else:
+                with torch.no_grad():
+                    param.fill_(float("nan"))
+
+    optimizer = CorruptingOptimizer(model.parameters(), lr=0.1, momentum=0.9)
+    next(model.parameters()).grad = torch.ones_like(next(model.parameters()))
+
+    class FakeScaler:
+        def get_scale(self):
+            return 1.0
+
+        def unscale_(self, optimizer):
+            pass
+
+        def step(self, optimizer):
+            optimizer.step()
+
+        def update(self):
+            pass
+
+    class FakeEMA:
+        updates = 0
+
+        def update(self, model):
+            self.updates += 1
+
+    trainer = object.__new__(BaseTrainer)
+    trainer.model, trainer.optimizer = model, optimizer
+    trainer.scaler, trainer.ema, trainer.epoch = FakeScaler(), FakeEMA(), 0
+    expected = "post-step optimizer" if poison_state else "post-step live model"
+    with pytest.raises(RuntimeError, match=expected):
+        trainer.optimizer_step()
+    assert trainer.ema.updates == 0
 
 
 @pytest.mark.parametrize(

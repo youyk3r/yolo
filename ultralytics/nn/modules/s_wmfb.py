@@ -79,7 +79,7 @@ class SemanticResidualReadout(nn.Module):
     def spatial_base(self, rgb, ir, size):
         """Read RGB then IR in LL/LH/HL/HH order and expand coarse cells, not wavelet coefficients."""
         coarse = self.base(torch.cat((*rgb, *ir), 1))
-        return coarse.repeat_interleave(2, -2).repeat_interleave(2, -1)[..., :size[0], :size[1]]
+        return nn.functional.interpolate(coarse, scale_factor=2, mode="nearest")[..., : size[0], : size[1]]
 
     def forward(self, rgb_a, ir_a, to_rgb, to_ir, relations, k, size, rgb_c=None, ir_c=None):
         """Return P4 (RGB, IR, fused) or the P5 fused tensor. Only P4 requires raw C."""

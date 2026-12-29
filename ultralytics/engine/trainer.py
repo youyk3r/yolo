@@ -493,6 +493,7 @@ class BaseTrainer:
                     self.optimizer.zero_grad()
                     break  # restart epoch loop with reduced batch size
                 if ni - last_opt_step >= self.accumulate:
+                    self.batch_i = ni
                     self.optimizer_step()
                     last_opt_step = ni
 
@@ -661,21 +662,19 @@ class BaseTrainer:
         """Save model training checkpoints with additional metadata."""
         import io
 
-        # A transient NaN/Inf permanently poisons the EMA running average (ema = decay*ema + (1-decay)*model), so
-        # save_model would otherwise skip every epoch and the run would finish with no checkpoint on valid input.
-        # Resync each poisoned EMA tensor from the live model where finite; any tensor that is non-finite in both is
-        # left for the nan_to_num_ pass below, so a usable checkpoint is always written.
+        model = unwrap_model(self.model)
         ema = unwrap_model(self.ema.ema)
-        if not all(torch.isfinite(v).all() for v in ema.state_dict().values() if isinstance(v, torch.Tensor)):
-            model_sd = unwrap_model(self.model).state_dict()
-            for k, v in ema.state_dict().items():
-                if isinstance(v, torch.Tensor) and not torch.isfinite(v).all() and torch.isfinite(model_sd[k]).all():
-                    v.copy_(model_sd[k])
+        self._require_finite_state(model.state_dict(), "live model")
+        self._require_finite_state(ema.state_dict(), "EMA")
+        self._require_finite_state(self.optimizer.state_dict(), "optimizer")
+        self._require_valid_scale(self.scaler.get_scale(), "checkpoint")
+        self._require_finite_state(self.scaler.state_dict(), "scaler")
         ema = deepcopy(ema).half()
-        # Clamp fp16 serialization overflow without mutating the live EMA.
-        for v in ema.state_dict().values():
-            if isinstance(v, torch.Tensor) and v.is_floating_point():
-                torch.nan_to_num_(v)
+        if not all(torch.isfinite(v).all() for v in ema.state_dict().values() if isinstance(v, torch.Tensor)):
+            # Keep finite values that exceed fp16 range rather than silently replacing them with limits.
+            ema = deepcopy(unwrap_model(self.ema.ema))
+        optimizer_state = convert_optimizer_state_dict_to_fp16(deepcopy(self.optimizer.state_dict()))
+        self._require_finite_state(optimizer_state, "serialized optimizer")
 
         # Serialize ckpt to a byte buffer once (faster than repeated torch.save() calls)
         buffer = io.BytesIO()
@@ -686,7 +685,7 @@ class BaseTrainer:
                 "model": None,  # resume and final checkpoints derive from EMA
                 "ema": ema,
                 "updates": self.ema.updates,
-                "optimizer": convert_optimizer_state_dict_to_fp16(deepcopy(self.optimizer.state_dict())),
+                "optimizer": optimizer_state,
                 "scaler": self.scaler.state_dict(),
                 "train_args": vars(self.args),  # save as dict
                 "train_metrics": {**self.metrics, **{"fitness": self.fitness}},
@@ -707,13 +706,20 @@ class BaseTrainer:
         )
         serialized_ckpt = buffer.getvalue()  # get the serialized content to save
 
-        # Save checkpoints
-        self.wdir.mkdir(parents=True, exist_ok=True)  # ensure weights directory exists
-        self.last.write_bytes(serialized_ckpt)  # save last.pt
+        # Atomically replace checkpoints only after validation and serialization have completed.
+        self.wdir.mkdir(parents=True, exist_ok=True)
+        temporary = self.last.with_suffix(f"{self.last.suffix}.tmp")
+        temporary.write_bytes(serialized_ckpt)
+        os.replace(temporary, self.last)
         if self.best_fitness == self.fitness:
-            self.best.write_bytes(serialized_ckpt)  # save best.pt
+            temporary = self.best.with_suffix(f"{self.best.suffix}.tmp")
+            temporary.write_bytes(serialized_ckpt)
+            os.replace(temporary, self.best)
         if (self.save_period > 0) and (self.epoch % self.save_period == 0):
-            (self.wdir / f"epoch{self.epoch}.pt").write_bytes(serialized_ckpt)  # save epoch, i.e. 'epoch3.pt'
+            epoch_file = self.wdir / f"epoch{self.epoch}.pt"
+            temporary = epoch_file.with_suffix(f"{epoch_file.suffix}.tmp")
+            temporary.write_bytes(serialized_ckpt)
+            os.replace(temporary, epoch_file)
         return True
 
     def get_dataset(self):
@@ -782,15 +788,84 @@ class BaseTrainer:
             self.model = self.get_model(cfg=cfg, weights=weights, verbose=RANK in {-1, 0})  # calls Model(cfg, weights)
         return ckpt
 
+    @staticmethod
+    def _require_finite_state(state, label):
+        """Reject nested model or optimizer state containing NaN/Inf tensors."""
+        invalid = []
+        stack = [("", state)]
+        while stack:
+            name, value = stack.pop()
+            if isinstance(value, torch.Tensor):
+                if value.is_floating_point() or value.is_complex():
+                    if not torch.isfinite(value).all():
+                        invalid.append(name or "<root>")
+            elif isinstance(value, dict):
+                stack.extend((f"{name}.{key}".strip("."), item) for key, item in value.items())
+            elif isinstance(value, (list, tuple)):
+                stack.extend((f"{name}[{i}]", item) for i, item in enumerate(value))
+        if invalid:
+            raise RuntimeError(f"Refusing {label}: non-finite tensor state in {', '.join(invalid[:8])}")
+
+    @staticmethod
+    def _require_valid_scale(scale, stage):
+        """Reject invalid AMP scales before they can enter a training update or checkpoint."""
+        if not math.isfinite(scale) or scale <= 0:
+            raise RuntimeError(f"Refusing {stage}: GradScaler scale must be finite and positive, got {scale}")
+
     def optimizer_step(self):
-        """Perform a single step of the training optimizer with gradient clipping and EMA update."""
-        self.scaler.unscale_(self.optimizer)  # unscale gradients
+        """Perform one finite optimizer update, rejecting invalid gradients before state mutation."""
+        scale_before = self.scaler.get_scale()
+        self._require_valid_scale(scale_before, f"optimizer update at epoch {self.epoch + 1}")
+        self.scaler.unscale_(self.optimizer)
+        bad_grads = []
+        total_nan = total_inf = total_gradients = 0
+        for name, param in self.model.named_parameters():
+            if param.grad is not None:
+                total_gradients += param.grad.numel()
+            if param.grad is not None and not torch.isfinite(param.grad).all():
+                n_nan, n_inf = int(torch.isnan(param.grad).sum()), int(torch.isinf(param.grad).sum())
+                total_nan += n_nan
+                total_inf += n_inf
+                bad_grads.append((name, n_nan, n_inf))
+        if bad_grads:
+            self.scaler.update()
+            scale_after = self.scaler.get_scale()
+            self.optimizer.zero_grad()
+            if not math.isfinite(scale_after) or scale_after <= 0 or scale_after >= scale_before:
+                details = ", ".join(f"{name}(NaN={n_nan}, Inf={n_inf})" for name, n_nan, n_inf in bad_grads[:8])
+                raise RuntimeError(
+                    f"GradScaler failed to back off after non-finite unscaled gradients at epoch {self.epoch + 1}, "
+                    f"batch {getattr(self, 'batch_i', 'unknown')} (gradients={total_gradients}, NaN={total_nan}, "
+                    f"Inf={total_inf}, scale {scale_before} -> {scale_after}; scaler={self.scaler.state_dict()}; "
+                    f"{details})"
+                )
+            LOGGER.warning(
+                f"Skipping optimizer update at epoch {self.epoch + 1}, batch {getattr(self, 'batch_i', 'unknown')}: "
+                f"unscaled gradients contain {total_nan + total_inf}/{total_gradients} non-finite values "
+                f"(NaN={total_nan}, Inf={total_inf}); scale {scale_before} -> {scale_after}; "
+                f"scaler={self.scaler.state_dict()}"
+            )
+            return False
+
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+        self._require_finite_state(
+            {
+                name: param.grad
+                for name, param in self.model.named_parameters()
+                if param.grad is not None
+            },
+            "clipped gradients",
+        )
         self.scaler.step(self.optimizer)
         self.scaler.update()
-        self.optimizer.zero_grad()
+        self._require_valid_scale(self.scaler.get_scale(), f"optimizer update at epoch {self.epoch + 1}")
+        self._require_finite_state(self.model.state_dict(), "post-step live model")
+        self._require_finite_state(self.optimizer.state_dict(), "post-step optimizer")
         if self.ema:
             self.ema.update(self.model)
+            self._require_finite_state(self.ema.ema.state_dict(), "post-update EMA")
+        self.optimizer.zero_grad()
+        return True
 
     def preprocess_batch(self, batch):
         """Allow custom preprocessing of model inputs and ground truths depending on task type."""
@@ -953,8 +1028,22 @@ class BaseTrainer:
                 ) from e
         self.resume = resume
 
+    def _validate_checkpoint_state(self, ckpt):
+        """Validate checkpoint components before mutating live training state."""
+        if ckpt.get("ema") is not None:
+            self._require_finite_state(ckpt["ema"].state_dict(), "checkpoint EMA")
+        if ckpt.get("optimizer") is not None:
+            self._require_finite_state(ckpt["optimizer"], "checkpoint optimizer")
+        scaler_state = ckpt.get("scaler") or {}
+        if scaler_state.get("scale") is not None:
+            self._require_valid_scale(scaler_state["scale"], "checkpoint load")
+            for factor in ("growth_factor", "backoff_factor"):
+                if factor in scaler_state and (not math.isfinite(scaler_state[factor]) or scaler_state[factor] <= 0):
+                    raise RuntimeError(f"Refusing checkpoint load: GradScaler {factor} is invalid")
+
     def _load_checkpoint_state(self, ckpt):
-        """Load optimizer, scaler, EMA, and best_fitness from checkpoint."""
+        """Validate and load optimizer, scaler, EMA, and best_fitness from checkpoint."""
+        self._validate_checkpoint_state(ckpt)
         if ckpt.get("optimizer") is not None:
             self.optimizer.load_state_dict(ckpt["optimizer"])
         if ckpt.get("scaler") is not None:
@@ -989,6 +1078,7 @@ class BaseTrainer:
         LOGGER.warning(f"{reason} detected (attempt {self.nan_recovery_attempts}/3), recovering from last.pt...")
         self._model_train()  # set model to train mode before loading checkpoint to avoid inference tensor errors
         _, ckpt = load_checkpoint(self.last)
+        self._validate_checkpoint_state(ckpt)
         ema = ckpt["ema"].float()
         ema_state = ema.state_dict()
         if not all(torch.isfinite(v).all() for v in ema_state.values() if isinstance(v, torch.Tensor)):
